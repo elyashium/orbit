@@ -1,0 +1,97 @@
+/*
+ * Tactile controls: thick ink outlines, pill and circle shapes, a flat fill when on, and a dotted
+ * halftone shadow offset to the bottom right (a dot pattern, not a gradient wash).
+ */
+:root {
+  --halftone: radial-gradient(var(--ink) 0.9px, transparent 1.1px);
+}
+
+/* The halftone shadow: a dotted copy of the shape, offset behind it.
+   No transform or isolation on .ht itself: either would put the dots on top of it. */
+.ht { position: relative; }
+.ht::after {
+  content: ""; position: absolute; inset: 0; transform: translate(4px, 4px); border-radius: inherit; z-index: -1;
+  background-image: var(--halftone); background-size: 4px 4px; opacity: .55; pointer-events: none;
+}
+
+/* ---------- The dial (customise) ---------- */
+.dial-btn {
+  width: 52px; height: 52px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--ink);
+  display: inline-grid; place-items: center; cursor: pointer; top: 0; left: 0; transition: top .15s, left .15s;
+}
+.dial-btn:hover { top: -1px; left: -1px; }
+.dial-btn:active { top: 1px; left: 1px; }
+.dial-btn:focus-visible { outline: 2px solid var(--orange); outline-offset: 3px; }
+.dial-face { display: block; transition: transform .55s cubic-bezier(.34, 1.56, .64, 1); }
+.dial-btn:hover .dial-face { transform: rotate(-18deg); }
+.dial-btn.on .dial-face { transform: rotate(135deg); }
+
+/* ---------- The panel: a wide, short drop-down that never scrolls ---------- */
+.home-tools .menu.wide.settings-menu {
+  top: calc(100% + 12px); bottom: auto; right: 0;
+  width: min(680px, calc(100vw - 40px)); max-height: none; overflow: visible;
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 30px;
+  padding: 20px 24px 22px; border: 2px solid var(--ink); border-radius: 20px; box-shadow: none;
+}
+.sm-col { display: flex; flex-direction: column; min-width: 0; }
+.settings-menu .menu-head { margin: 16px 0 9px; display: flex; align-items: baseline; gap: 8px; }
+.settings-menu .sm-col > .menu-head:first-child { margin-top: 0; }
+.menu-head-note { text-transform: none; letter-spacing: 0; font-family: var(--sans); font-size: 12px; color: var(--mute); }
+.settings-menu .menu-note { margin-top: 10px; font-size: 12.5px; }
+.settings-menu .ht::after { transform: translate(3px, 3px); }
+
+/* Segmented pill: one outline, dividers, the chosen segment filled. */
+.pill-seg { display: flex; border: 2px solid var(--ink); border-radius: 999px; background: #fff; }
+.pill-seg button {
+  flex: 1; border: 0; background: none; padding: 9px 8px; font-size: 13.5px; color: var(--ink); white-space: nowrap;
+  border-left: 2px solid var(--ink); transition: background .18s;
+}
+.pill-seg button:first-child { border-left: 0; border-radius: 999px 0 0 999px; }
+.pill-seg button:last-child { border-radius: 0 999px 999px 0; }
+.pill-seg button:hover:not(.on) { background: var(--pink-soft); }
+.pill-seg button.on { background: var(--pink); font-weight: 600; }
+
+/* Toggle chips (channels): outline pill with a check circle that fills when on. */
+.chip-row { display: flex; flex-wrap: wrap; gap: 9px; }
+.chip-toggle {
+  display: inline-flex; align-items: center; gap: 7px; border: 2px solid var(--ink); border-radius: 999px; background: #fff;
+  padding: 4px 13px 4px 5px; font-size: 13.5px; color: var(--ink); transition: background .18s;
+}
+.chip-toggle .tick { width: 20px; height: 20px; border-radius: 50%; border: 2px solid var(--ink); display: grid; place-items: center; background: #fff; transition: background .18s; }
+.chip-toggle .tick svg { opacity: 0; transition: opacity .15s; }
+.chip-toggle.on { background: var(--pink-soft); }
+.chip-toggle.on .tick { background: var(--orange); }
+.chip-toggle.on .tick svg { opacity: 1; }
+
+/* ---------- Knob slider: outlined track, filled to the knob, a big white knob with a dotted shadow ---------- */
+.knob-slider { position: relative; height: 36px; margin: 2px 0 0; --knob: 34px; }
+.ks-track { position: absolute; left: 0; right: 0; top: 50%; height: 18px; margin-top: -9px; border: 2px solid var(--ink); border-radius: 999px; background: #fff; overflow: hidden; }
+.ks-fill { height: 100%; width: calc(var(--knob) / 2 + (100% - var(--knob)) * var(--f)); background: var(--orange); }
+.ks-knob {
+  position: absolute; top: 1px; left: calc((100% - var(--knob)) * var(--f)); width: var(--knob); height: var(--knob); border-radius: 50%;
+  background: #fff; border: 2px solid var(--ink); pointer-events: none; transition: left .12s ease-out;
+}
+.knob-slider input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.knob-slider input:focus-visible ~ .ks-knob { outline: 2px solid var(--orange); outline-offset: 2px; }
+.slider-ends { display: flex; justify-content: space-between; margin-top: 8px; font-family: var(--mono); font-size: 10.5px; letter-spacing: .06em; color: var(--mute); }
+
+/* ---------- Switch: a filled track and a big white knob that overhangs it ---------- */
+.switch-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 20px; font-size: 13.5px; cursor: pointer; }
+.switch-row input { position: absolute; opacity: 0; pointer-events: none; }
+.switch { position: relative; flex: none; width: 62px; height: 30px; border: 2px solid var(--ink); border-radius: 999px; background: var(--paper); transition: background .2s; }
+.switch .sw-knob {
+  position: absolute; top: -4px; left: -4px; width: 34px; height: 34px; border-radius: 50%; background: #fff; border: 2px solid var(--ink);
+  transition: left .22s var(--ease, ease);
+}
+.switch.on { background: var(--orange); }
+.switch.on .sw-knob { left: calc(100% - 30px); }
+.switch-row input:focus-visible + .switch { outline: 2px solid var(--orange); outline-offset: 3px; }
+
+/* ---------- Phones: one column, as a sheet from the bottom of the screen ---------- */
+@media (max-width: 760px) {
+  .home-tools .menu.wide.settings-menu {
+    position: fixed; top: auto !important; bottom: 12px !important; left: 12px; right: 12px; width: auto;
+    grid-template-columns: minmax(0, 1fr); padding: 16px 18px 18px; z-index: 80;
+  }
+  .settings-menu .sm-col + .sm-col { margin-top: 16px; }
+}

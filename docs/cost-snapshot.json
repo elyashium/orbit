@@ -1,0 +1,51 @@
+[
+  {
+    "brief": 1,
+    "campaignId": "cmp_nTz--25V4luW",
+    "models": [
+      "firecrawl",
+      "gpt-6-luna",
+      "gpt-6.1-sol",
+      "gpt-6.1-terra",
+      "text-embedding-3-small"
+    ],
+    "calls": 52,
+    "input": 164909,
+    "cached": 106783,
+    "output": 7885,
+    "costUsd": 0.11459975,
+    "unknownCost": 2
+  },
+  {
+    "brief": 2,
+    "campaignId": "cmp_AvT_0WJVj56R",
+    "models": [
+      "gpt-6-luna",
+      "gpt-6.1-sol",
+      "gpt-6.1-terra",
+      "text-embedding-3-small"
+    ],
+    "calls": 39,
+    "input": 114535,
+    "cached": 72751,
+    "output": 5923,
+    "costUsd": 0.08445519,
+    "unknownCost": 0
+  },
+  {
+    "brief": 3,
+    "campaignId": "cmp_HbVsowpUWd4a",
+    "models": [
+      "gpt-6-luna",
+      "gpt-6.1-sol",
+      "gpt-6.1-terra",
+      "text-embedding-3-small"
+    ],
+    "calls": 25,
+    "input": 73568,
+    "cached": 40064,
+    "output": 4264,
+    "costUsd": 0.07169481500000001,
+    "unknownCost": 0
+  }
+]

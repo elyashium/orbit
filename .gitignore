@@ -1,0 +1,38 @@
+# Secrets and machine-specific configuration
+.env*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local app state: imported brands, conversations, uploads, traces and caches
+/.data/
+
+# Supplied evaluation material (import locally; do not redistribute)
+/candidate/
+
+# Dependencies, builds and generated reports
+node_modules/
+/dist/
+/coverage/
+/test-results/
+/playwright-report/
+*.tsbuildinfo
+*.log
+
+# Planning drafts and exploratory work. Keep only final README assets/evidence.
+/research/
+/docs/*
+!/docs/assets/
+!/docs/cost-snapshot.json
+
+# Editor, OS and temporary files
+/.idea/
+/.vscode/
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.tmp
+*.bak
+*~
