@@ -205,6 +205,12 @@ The sample-brand briefs held up too:
 - The self-contradicting brief got two pointed questions.
 - The request for TikTok, a billboard and a press release got a plain "I can't make those", with the supported formats offered instead.
 
+Reviewing those plans turned up four more problems, now fixed:
+- **An invented date.** For "evenburn webinar push next month", the plan assumed "the webinar is December 16". Nobody had said so. The planner is now told never to invent event facts. A code check also catches any date the plan states that isn't in the brief, your answers or its own proposed publish dates, and sends the plan back.
+- **Unrequested corrections.** Plans listed "corrections" for things the brief never asked for, such as an old statistic the planner found in the brand's own sales notes. Corrections now have to match something you actually asked for.
+- **The wrong recommendation.** "Go with your recommendations" was passed to the planner as "take the first option", but the recommended option isn't always first. Each question's actual recommendation is now passed along.
+- **The same lookup twice.** "Revenue last year" and "revenue in 2025" were treated as different brand questions, so the answer came twice. Time words and years are now ignored when spotting repeat questions.
+
 ## What I left out, and what I'd do with two more weeks
 
 Left out on purpose: publishing and scheduling (the assignment stops at reviewable assets), and accounts (it's a local, single-user tool). Known rough edges: the semantic checker still raises some false alarms, and brands and campaigns are still JSON files rewritten on every save. The concurrency tests found no lost updates, since everything goes through one process, but a database would be safer.

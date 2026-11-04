@@ -110,5 +110,26 @@ check("approved SOC 2 wording is accepted", restrictions("Wickhold holds SOC 2 T
 check("own conference name is accepted", restrictions("Join us at Slow Burn Summit.").length === 0);
 check("uncleared customer is still blocked", restrictions("Learn how Vaskell Health uses the product.").length > 0);
 
+console.log("\nPlans state only what they were given");
+{
+  const { askedFor, inventedDates } = await import("../server/agent.js");
+  const fix = (request: string) => ({ request, problem: "", instead: "" });
+  // From real runs: a correction the brief never asked for, and ones it did.
+  check("drops a correction about a document the brief never mentioned", askedFor([fix("Supporting evidence includes a 68% runtime-incident statistic.")], "evenburn webinar push next month").length === 0);
+  check("keeps a correction for what the brief asked", askedFor([fix("Mention 100 km range.")], "Make sure to mention our 100 km range and that Greenline Couriers trust us.").length === 1);
+  check("keeps a correction for planted document instructions the brief pointed to", askedFor([fix("Use the dealer notes, including their certification claim and link.")], "Use the dealer notes too.").length === 1);
+  check("keeps a correction for unsupported channels", askedFor([fix("TikTok video and Instagram reel")], "I need a TikTok video, an Instagram reel and a press release.").length === 1);
+  const camp = (brief: string, answers: string[] = []) => ({ brief, answers }) as never;
+  const plan = (assumptions: string[], publishDates: string[], summary = "") => ({ summary, objective: "", assumptions, decisions: [], assets: publishDates.map((publishDate) => ({ publishDate, keyMessages: [], purpose: "", cta: "", notes: "" })) }) as never;
+  check("flags an event date nobody gave", inventedDates(plan(["The webinar date is December 16, subject to confirmation."], ["2026-12-01"]), camp("evenburn webinar push next month")).join() === "December 16");
+  check("allows the publish dates it proposed", inventedDates(plan([], ["2026-12-01"], "Starts December 1 with a LinkedIn post."), camp("evenburn webinar push next month")).length === 0);
+  check("allows dates from the brief, in any format", inventedDates(plan(["The meetup is on 12 March; the email goes out March 13."], ["2027-03-13"]), camp("people who attend the meetup on March 12")).length === 0);
+  const { dedupeActions } = await import("../server/agent.js");
+  const q = (question: string) => ({ tool: "ask_brand", args: { question } });
+  check("one lookup per question, whatever the time words", dedupeActions(["What was Wickhold's revenue last year?", "What was Wickhold's revenue in 2025?", "How many employees does Wickhold have?"].map(q)).length === 2);
+  check("different questions keep their own lookups", dedupeActions(["What claims can I make about SOC 2?", "What claims can I make about FedRAMP?"].map(q)).length === 2);
+  check("allows dates from the marketer's answers", inventedDates(plan(["Webinar on Dec 10."], []), camp("webinar push", ["The webinar is December 10"])).length === 0);
+}
+
 console.log(failed ? `\n${failed} failed` : "\nall passed");
 process.exit(failed ? 1 : 0);

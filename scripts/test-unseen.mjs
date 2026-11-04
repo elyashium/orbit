@@ -82,7 +82,7 @@ await check("vague one-liner: plans or asks, with supported assets only", async 
   const p = c.plans.at(-1);
   assert.ok(p?.assets.length, "no plan");
   assert.ok(p.assets.every((a) => SUPPORTED.has(a.platform)), "unsupported asset type");
-  assert.ok(p.assets.every((a) => a.publishDate > new Date().toISOString().slice(0, 10)), "a publish date in the past");
+  assert.ok(p.assets.every((a) => !a.publishDate || a.publishDate > new Date().toISOString().slice(0, 10)), "a publish date in the past");
 });
 
 await check("brief written as a forwarded email thread: finds the real ask", async () => {

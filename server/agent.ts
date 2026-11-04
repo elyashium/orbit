@@ -48,6 +48,8 @@ When to ask questions (no fixed number; one round only):
 
 Otherwise:
 - Respect dates, audiences, authors and asset lists the brief gives. Keep separate audiences separate.
+- Never invent facts about the event or offer: dates, times, speakers, prices, links. If the plan depends on one the brief doesn't give (a webinar date), ask, or leave it open as "date to confirm"; never pick one. Publish dates you propose for the assets are fine.
+- "corrections" are only for things the brief or the marketer asked for that the brand doesn't allow. Problems in the brand's own documents (an old statistic, a sales-deck claim) are not corrections: just don't use them.
 - researchQueries: up to 2 web searches for fresh, citable third-party statistics, only if the brief welcomes external research or the plan needs a market figure the brand context lacks. Never include the brand's own name or product names in queries.
 - style: how the campaign should sound, from the brief and brand voice (tone in 1-3 words, perspective, short notes).
 - success: the one metric that shows this campaign worked, matched to its goal (awareness: reach or engaged audience; consideration: clicks, demo-page visits; conversion: sign-ups, demo requests), where to read it, and a target ONLY if the brief or brand states one (otherwise target is "set a baseline in week one"). Each asset's kpi is the action that asset should drive.
@@ -131,7 +133,8 @@ export function spendLine(c: Campaign): string {
  * different words ("revenue last year" and "revenue in 2025"), which shows up as two answers.
  */
 export function dedupeActions<T extends { tool: string; args?: Record<string, unknown> }>(actions: T[]): T[] {
-  const words = (s: string) => new Set(s.toLowerCase().match(/[a-z0-9]{3,}/g)?.filter((w) => !STOP.has(w)) ?? []);
+  // Time words and years don't change what's being asked: "revenue last year" = "revenue in 2025".
+  const words = (s: string) => new Set(s.toLowerCase().match(/[a-z0-9]{3,}/g)?.filter((w) => !STOP.has(w) && !TIME.has(w) && !/^(19|20)\d\d$/.test(w)) ?? []);
   const kept: T[] = [];
   for (const a of actions) {
     const key = JSON.stringify(a.args ?? {}).toLowerCase().replace(/\s+/g, " ");
@@ -148,6 +151,7 @@ export function dedupeActions<T extends { tool: string; args?: Record<string, un
   return kept;
 }
 const STOP = new Set(["the", "and", "what", "was", "were", "does", "did", "has", "have", "for", "are", "can", "our", "its", "how", "this", "that", "with", "brand", "about", "you", "your", "much", "many"]);
+const TIME = new Set(["last", "year", "years", "next", "current", "currently", "now", "today", "ago", "recent", "recently", "latest", "month", "months", "quarter", "fiscal", "annual"]);
 
 /** Today, so "mid-February" or "next Tuesday" resolve to the right dates. */
 function todayLine(): string {
@@ -194,6 +198,51 @@ function planProblems(brand: Brand, plan: PlannerOut["plan"]): string {
   return lines.join("\n");
 }
 
+const STOP_WORDS = new Set("the and for with that this from into about our your their they them what when which will would should could must have has had been being were was are its it's not but use using say says".split(" "));
+const termsOf = (s: string) => new Set((s.toLowerCase().match(/[a-z0-9][a-z0-9%-]{3,}/g) ?? []).filter((w) => !STOP_WORDS.has(w)));
+
+/**
+ * A correction must answer something the marketer asked for. The planner sometimes "corrects" a
+ * problem it found in the brand's own documents (an old sales-deck statistic the brief never
+ * mentioned); that's noise in the plan, so it's dropped here.
+ */
+export function askedFor(corrections: Plan["corrections"], asked: string): Plan["corrections"] {
+  const said = termsOf(asked);
+  return corrections.filter((x) => {
+    const t = [...termsOf(x.request)];
+    const hit = t.filter((w) => said.has(w)).length;
+    return hit >= 2 || (t.length > 0 && hit / t.length >= 0.4);
+  });
+}
+
+const MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
+/** Month-day dates in a text ("March 12", "12 March", "2027-03-12"), as "3-12". */
+function datesIn(text: string): Set<string> {
+  const out = new Set<string>();
+  const t = text.toLowerCase();
+  const m = MONTHS.map((x) => x.slice(0, 3)).join("|");
+  for (const x of t.matchAll(new RegExp(`\\b(${m})[a-z]*\\.?\\s+(\\d{1,2})(?!\\d)`, "g"))) out.add(`${MONTHS.findIndex((n) => n.startsWith(x[1])) + 1}-${Number(x[2])}`);
+  for (const x of t.matchAll(new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(${m})[a-z]*`, "g"))) out.add(`${MONTHS.findIndex((n) => n.startsWith(x[2])) + 1}-${Number(x[1])}`);
+  for (const x of t.matchAll(/\b20\d\d-(\d\d)-(\d\d)\b/g)) out.add(`${Number(x[1])}-${Number(x[2])}`);
+  return out;
+}
+
+/**
+ * Dates the plan states as facts (in its summary, messages, assumptions or decisions) that come from
+ * nowhere: not the brief, not the marketer's answers, not a publish date the planner proposed, not
+ * today. The planner once assumed "the webinar is December 16" for a brief that gave no date.
+ */
+export function inventedDates(plan: NonNullable<PlannerOut["plan"]>, c: Campaign): string[] {
+  const known = datesIn(`${c.brief}\n${c.answers.join("\n")}\n${(plan.assets ?? []).map((a) => a.publishDate).join(" ")}\n${new Date().toISOString().slice(0, 10)}`);
+  const stated = [plan.summary, plan.objective, ...(plan.assumptions ?? []), ...(plan.decisions ?? []).map((d) => `${d.decision} ${d.because}`), ...(plan.assets ?? []).flatMap((a) => [...(a.keyMessages ?? []), a.purpose, a.cta, a.notes])]
+    .filter(Boolean)
+    .join("\n");
+  return [...datesIn(stated)].filter((d) => !known.has(d)).map((d) => {
+    const [mo, day] = d.split("-").map(Number);
+    return `${MONTHS[mo - 1][0].toUpperCase()}${MONTHS[mo - 1].slice(1)} ${day}`;
+  });
+}
+
 /** First plan (or questions) for a new brief. */
 export async function planCampaign(c: Campaign) {
   const brand = brandOf(c);
@@ -229,11 +278,17 @@ export async function planCampaign(c: Campaign) {
     say(c, questions.length === 1 ? "One thing would change the plan, so I'd rather ask than guess:" : `${questions.length} things would change the plan, so I'd rather ask than guess:`, { type: "questions", questions });
     return;
   }
-  // Guard: a plan must have assets and must not build on anything the brand forbids.
-  const problems = planProblems(brand, out.plan);
+  // Guard: a plan must have assets, must not build on anything the brand forbids, and must not
+  // state event dates nobody gave it.
+  const invented = out.plan ? inventedDates(out.plan, c) : [];
+  const problems = [
+    planProblems(brand, out.plan),
+    invented.length ? `- The plan states ${invented.join(", ")}, but no such date is in the brief or the answers. Don't invent dates for events or deadlines: ask, or write "date to confirm".` : "",
+  ].filter(Boolean).join("\n");
   if (problems) out = await ask(problems);
   if (!out.plan?.assets?.length) throw new Error("The planner did not produce any assets; try again or rephrase the brief.");
   const plan = finalizePlan(out.plan, c.plans.length + 1);
+  plan.corrections = askedFor(plan.corrections, `${c.brief}\n${c.answers.join("\n")}`);
   // A numeric target must come from the brief; the planner doesn't get to invent one.
   if (plan.success && /\d/.test(plan.success.target) && !(plan.success.target.match(/\d[\d,.]*/g) ?? []).every((n) => c.brief.includes(n))) plan.success.target = "Set a baseline in week one";
   c.plans.push(plan);
@@ -263,6 +318,8 @@ export async function revisePlan(c: Campaign, instruction: string) {
     ].filter(Boolean).join("\n\n"),
   });
   const plan = finalizePlan(out.plan, prev.revision + 1, prev.style);
+  // Corrections carried over from the last revision stay; new ones must answer something asked for.
+  plan.corrections = [...plan.corrections.filter((x) => prev.corrections.some((p) => p.request === x.request)), ...askedFor(plan.corrections.filter((x) => !prev.corrections.some((p) => p.request === x.request)), `${c.brief}\n${c.answers.join("\n")}\n${instruction}`)];
   plan.applied = applied(brand, c);
   c.plans.push(plan);
   c.state = "planned";
@@ -506,10 +563,10 @@ export async function runTool(c: Campaign, tool: string, args: Record<string, un
       return answerFromBrand(c, String(args.question ?? original));
     case "answer": {
       const asked = c.messages.findLast((m) => m.card?.type === "questions")?.card;
-      const qs = asked?.type === "questions" ? asked.questions.map((q, i) => `${i + 1}. ${q.question} [options: ${q.options.join(" | ")}]`).join("\n") : "";
+      const qs = asked?.type === "questions" ? asked.questions.map((q, i) => `${i + 1}. ${q.question} [options: ${q.options.join(" | ")}] [your recommendation: ${q.recommended ?? q.options[0]}]`).join("\n") : "";
       c.answers.push(
         qs
-          ? `You asked:\n${qs}\nThe marketer replied: "${String(args.answers ?? original)}"\nAny question their reply doesn't settle: take the first option (your recommendation) and list it under assumptions.`
+          ? `You asked:\n${qs}\nThe marketer replied: "${String(args.answers ?? original)}"\nAny question their reply doesn't settle: use your recommendation for it, exactly as stated above, and list it under assumptions.`
           : String(args.answers ?? original),
       );
       await planCampaign(c);
