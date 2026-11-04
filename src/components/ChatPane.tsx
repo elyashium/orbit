@@ -84,8 +84,8 @@ function Questions({ questions, onSend, disabled }: { questions: Question[]; onS
         </div>
       ))}
       <div className="q-actions">
-        <button className="btn primary" disabled={disabled} onClick={() => send(false)}>Send answers</button>
-        <button className="btn ghost" disabled={disabled} onClick={() => send(true)}>Use your recommendations</button>
+        <button className="btn primary" disabled={disabled || questions.some(q => !answerOf(q, false)?.trim())} onClick={() => send(false)}>Send answers</button>
+        <button className="btn ghost" disabled={disabled || questions.some(q => !q.options.includes(q.recommended))} onClick={() => send(true)}>Use your recommendations</button>
       </div>
     </div>
   );

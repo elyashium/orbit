@@ -44,6 +44,7 @@ When to ask questions (no fixed number; one round only):
 - Usually that means no questions; for a vague brief, one or two. Every question costs the marketer time.
 - If saved preferences or a past campaign settle something, don't ask: state the assumption and where it came from, e.g. "Audience: platform leads (as in your last campaign)".
 - Each question gives 2-4 options. An option is a short label (at most 8 words); what it would change goes in "effects". "why" is one sentence of at most 20 words. Use dates from the brief or later; never past years.
+- "recommended" must be an exact label from that question's options, never null or omitted. It is a suggestion for the marketer to accept or change, not a decision already made. Even when the choice is open, suggest a reasonable starting point without pretending the marketer chose it.
 - If the brief doesn't name what is being promoted (a product, launch, offer, event or idea), the first question asks exactly that, offering the brand's products as options.
 
 Otherwise:
