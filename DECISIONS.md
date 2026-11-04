@@ -123,7 +123,6 @@ Why each one:
 - **Terra for writing.** Writing produces the most output tokens, so output price matters most here, and Terra costs half what Sol does. It's also the model in the lineup meant for writing. Brand voice comes mostly from the cached brand prefix and the writing samples, not from extra model size.
 - **One model for everything** would either be cheap with weaker plans and conflict handling (Luna), or cost several times more for no gain on extraction and checks (Sol).
 
-For the take-home, use the supplied OpenAI key and endpoint.
 
 Every prompt starts with the same brand prefix, so the provider can cache it. Cache use is measured from what the provider actually returns, not assumed. [COSTS.md](COSTS.md) has the real numbers.
 
