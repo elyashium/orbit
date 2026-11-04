@@ -167,6 +167,12 @@ export function channelReminder(brand: Brand, platform: PlannedAsset["platform"]
  * Names the brand forbids using (from restrictions like "X is not cleared" / "X left the company")
  * plus banned claim wordings. Used to check plans and assets mechanically.
  */
+/** The wording a qualified claim's note requires, when it names one: `…the exact qualifier "in X lab benchmarks, 2026"`. */
+export function requiredQualifier(note?: string): string | undefined {
+  const m = note?.match(/qualifier[^“"”]{0,60}[“"]([^”"]{6,80})[”"]/i);
+  return m?.[1].toLowerCase().replace(/[.\s]+$/, "") || undefined;
+}
+
 export function blockedTerms(brand: Brand): { term: string; why: string }[] {
   const k = brand.kernel!;
   const out: { term: string; why: string }[] = [];
@@ -485,6 +491,18 @@ export function lintDeterministic(brand: Brand, asset: PlannedAsset, c: AssetCon
   const mergeOk = (tag: string) => asset.kind === "email" && /^\{\{\s*(first_name|last_name|full_name|name|company|company_name|city|email)\s*\}\}$/i.test(tag) && brandUses(brand, tag);
   const placeholder = [...all.matchAll(/\[[^\]\n]{1,40}\](?!\()|\{\{[^}\n]{1,40}\}\}|<(?:link|url|insert[^>]*)>|\bTBD\b|\blorem ipsum\b/gi)].find((m) => !mergeOk(m[0]));
   if (placeholder) issues.push({ severity: "error", rule: "Unfilled placeholder", message: `Contains "${placeholder[0]}". Replace it with the real link or text from the brand's materials, or remove it.` });
+
+  // A qualified claim keeps its required qualifier in the same sentence: "under 2% CPU overhead on a
+  // typical node" alone is not the approved claim when Legal requires "in … lab benchmarks, 2026".
+  const sentences = all.toLowerCase().split(/(?<=[.!?])\s+|\n+/);
+  for (const cl of brand.kernel!.claims.filter((x) => x.status === "qualified")) {
+    const q = requiredQualifier(cl.note);
+    if (!q) continue;
+    const core = cl.text.toLowerCase().replace(/[."]+$/g, "").replace(q, "").replace(/[\s,;:]+$/, "").trim();
+    if (core.length < 12) continue;
+    if (sentences.some((s) => s.includes(core) && !s.includes(q)))
+      issues.push({ severity: "error", rule: "Missing qualifier", message: `"${core}" needs "${q}" in the same sentence.` });
+  }
 
   // Approved sentences are cut out first: a banned shortening ("Under 2% CPU overhead on a typical
   // node") sits inside the approved full sentence, which must not trip it.

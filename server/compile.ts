@@ -53,14 +53,18 @@ interface DocClass {
 
 const ARCHIVE_PATH = /(^|\/)(archive|archived|old|deprecated|legacy|past)(\/|[-_])/i;
 
-/** Governance says e.g. "replace the 2024 guidelines in full", and this document is the 2024 guidelines. */
-function isNamedAsReplaced(governance: string, doc: RawDoc, role: string): boolean {
-  for (const m of governance.matchAll(/replac\w* (?:the )?((?:19|20)\d{2}) ([a-z]+)/g)) {
-    const [, year, kind] = m;
-    const stem = kind.replace(/s$/, "");
-    if ((doc.path + doc.text.slice(0, 400)).includes(year) && (doc.path + " " + role).toLowerCase().includes(stem)) return true;
-  }
-  return false;
+type Replacement = { year: string; stem: string; from: string };
+
+/** Statements like "these guidelines replace the 2024 guidelines in full", with the document that made them. */
+function replacementsIn(text: string, from: string): Replacement[] {
+  return [...text.toLowerCase().matchAll(/replac\w* (?:the )?((?:19|20)\d{2}) ([a-z]+)/g)].map(([, year, kind]) => ({ year, stem: kind.replace(/s$/, ""), from }));
+}
+
+/** Another document says it replaces "the 2024 guidelines", and this document is the 2024 guidelines. */
+function isNamedAsReplaced(replacements: Replacement[], doc: RawDoc, role: string): boolean {
+  const head = doc.path + doc.text.slice(0, 400);
+  const kind = (doc.path + " " + role).toLowerCase();
+  return replacements.some((r) => r.from !== doc.path && head.includes(r.year) && kind.includes(r.stem));
 }
 
 const lineOf = (d: RawDoc) => `- ${d.path} :: ${d.text.slice(0, 260).replace(/\s+/g, " ")}`;
@@ -115,12 +119,13 @@ async function classifyDocs(brand: Brand, docs: RawDoc[], governance: string): P
     }
   });
   const byPath = new Map(docs.map((d) => [d.path, store.cacheGet<DocClass>(keyOf(d))]).filter((e): e is [string, DocClass] => !!e[1]));
-  const gov = governance.toLowerCase();
+  // Supersession statements usually sit in a document's opening, which governance retrieval can miss.
+  const replacements = [...replacementsIn(governance, ""), ...docs.flatMap((d) => replacementsIn(d.text.slice(0, 1500), d.path))];
   return docs.map((d) => {
     const c = byPath.get(d.path);
     let tier: Tier = c && TIERS.includes(c.tier) ? c.tier : ARCHIVE_PATH.test(d.path) ? "historical" : "general";
     // "Historical" removes a document from extraction, so it needs evidence beyond the model's say-so.
-    const evidence = ARCHIVE_PATH.test(d.path) || /supersed|replaced by|no longer (current|used)|archiv/i.test(d.text.slice(0, 600)) || isNamedAsReplaced(gov, d, c?.role ?? "");
+    const evidence = ARCHIVE_PATH.test(d.path) || /supersed|replaced by|no longer (current|used)|archiv/i.test(d.text.slice(0, 600)) || isNamedAsReplaced(replacements, d, c?.role ?? "");
     if (tier === "historical" && !evidence) tier = /playbook|channel/i.test(c?.role ?? d.path) ? "playbook" : /guideline/i.test(c?.role ?? "") ? "guidelines" : "general";
     return { path: d.path, role: c?.role ?? "document", tier };
   });
@@ -616,6 +621,9 @@ async function mergeList(brand: Brand, label: string, items: string[], max: numb
   const batches: string[][] = Array.from({ length: n }, () => []);
   for (const it of items) batches[parseInt(hash(it).slice(0, 8), 16) % n].push(it);
   for (let i = batches.length - 1; i >= 0; i--) if (!batches[i].length) batches.splice(i, 1);
+  // If a merge fails or comes back empty, keep the batch's own items (already in authority order)
+  // instead of dropping a whole section of the brand. Empty results are never cached.
+  const unmerged = (batch: string[]) => ({ rules: batch.map((s) => s.replace(/^\[[a-z]+\]\s*/, "")).slice(0, max) });
   const merged = await pool(batches, 2, (batch) =>
     cached(`digest:${PROMPT_VERSION}:${hash(label + max + batch.join("\n"))}`, () =>
       callJson<{ rules: string[] }>({
@@ -626,11 +634,17 @@ async function mergeList(brand: Brand, label: string, items: string[], max: numb
         system:
           `Merge a brand's ${label} into at most ${max} short, non-overlapping instructions a copywriter must follow. ` +
           "Keep exact numbers, names, product terms and quoted phrases. Items are tagged with their source authority; when two disagree, keep the higher one ([legal] > [guidelines] > [playbook] > [general]). " +
-          "Prefer concrete, checkable instructions; drop vague or duplicate ones. Do not add anything that is not in the items. Drop the tags in your output. " +
+          "Prefer concrete, checkable instructions; drop vague or duplicate ones. Keep each instruction under 30 words. Do not add anything that is not in the items. Drop the tags in your output. " +
           'Return JSON {"rules":["..."]}.',
         user: batch.map((s) => `- ${s}`).join("\n"),
-      }).then((r) => ({ rules: (r.rules ?? []).filter((x) => typeof x === "string" && x.trim()).slice(0, max) })),
-    ),
+      }).then((r) => {
+        const rules = (r.rules ?? []).filter((x) => typeof x === "string" && x.trim()).slice(0, max);
+        if (!rules.length) throw new Error(`Empty merge for ${label}`);
+        return { rules };
+      }),
+    )
+      .then((r) => (r.rules.length ? r : unmerged(batch)))
+      .catch(() => unmerged(batch)),
   );
   const out = merged.flatMap((m) => m.rules);
   // Several batches: merge their outputs once more (tags are gone, so authority was applied per batch).

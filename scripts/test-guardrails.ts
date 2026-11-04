@@ -92,7 +92,20 @@ const restrictions = (text: string) => lintDeterministic(brand,
 const cpu = brand.kernel!.claims.find((c) => (c.status === "approved" || c.status === "qualified") && /under 2% CPU overhead/i.test(c.text));
 check("CPU claim fixture exists", !!cpu);
 if (cpu) check("full approved CPU sentence is accepted", restrictions(cpu.text).length === 0);
-check("banned CPU shortening remains blocked", restrictions("Under 2% CPU overhead on a typical node").length > 0);
+const blocking = (text: string) => lintDeterministic(brand,
+  { id: "restriction-test", label: "LinkedIn 1", kind: "social", platform: "linkedin" } as never,
+  { text } as never, { brief: "", verified: "" },
+).filter((i) => i.rule === "Brand restriction" || i.rule === "Missing qualifier");
+check("banned CPU shortening remains blocked", blocking("Under 2% CPU overhead on a typical node").length > 0);
+check("approved CPU sentence from Legal passes every blocking check", blocking("Wickhold Quenchline adds under 2% CPU overhead on a typical node in Wickhold lab benchmarks, 2026.").length === 0);
+
+// Fixed fixture, independent of what the import extracted.
+const qualified = structuredClone(brand);
+qualified.kernel!.claims = [{ id: "q1", text: "contains a threat in 38 seconds", status: "qualified", note: 'Needs the exact qualifier "in Acme lab tests, 2026" in the same sentence.', sources: [] }];
+const lintQ = (text: string) => lintDeterministic(qualified, { id: "q", label: "LinkedIn 1", kind: "social", platform: "linkedin" } as never, { text } as never, { brief: "", verified: "" }).filter((i) => i.rule === "Missing qualifier");
+check("qualifier: bare figure is flagged", lintQ("Our agent contains a threat in 38 seconds. Try it.").length === 1);
+check("qualifier: same-sentence qualifier passes", lintQ("Our agent contains a threat in 38 seconds in Acme lab tests, 2026.").length === 0);
+check("qualifier: qualifier in another sentence is flagged", lintQ("Our agent contains a threat in 38 seconds. In Acme lab tests, 2026.").length === 1);
 check("approved SOC 2 wording is accepted", restrictions("Wickhold holds SOC 2 Type II, renewed January 2026.").length === 0);
 check("own conference name is accepted", restrictions("Join us at Slow Burn Summit.").length === 0);
 check("uncleared customer is still blocked", restrictions("Learn how Vaskell Health uses the product.").length > 0);

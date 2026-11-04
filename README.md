@@ -13,7 +13,7 @@ Orbit turns a messy brand folder into a campaign you can actually review. You gi
 
 I built this for the Magi brand-aware campaign agent take-home. The tricky part of the sample brand isn't writing copy. Its folder disagrees with itself: old claims, newer legal rules, images you're not allowed to use, and briefs that sometimes ask for things the brand can't say.
 
-[Decisions](DECISIONS.md) · [Costs](COSTS.md) · [Demo script](DEMO_SCRIPT.md)
+[Decisions](DECISIONS.md) · [Costs](COSTS.md)
 
 ## Run it
 
@@ -56,7 +56,7 @@ The mic button needs a `SARVAM_API_KEY`. It's optional; without it, the button j
 | Research | Web search and page reading through Firecrawl, kept separate from what the brand documents say |
 | Inspector | Every model call with its payload, tokens, cache hits and cost |
 
-It reads Markdown, text, PDF, DOCX and HTML, plus JSON or CSV image metadata. Nothing in the app is specific to the sample brand. Sample names show up only in tests.
+It reads Markdown, text, PDF, DOCX and HTML, plus JSON or CSV image metadata. Nothing in the app is specific to the sample brand: no brand names, rules or file paths drive its behaviour. Sample names appear only in tests and a few code comments that explain past bugs.
 
 ## How it works
 

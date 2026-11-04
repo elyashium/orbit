@@ -36,3 +36,6 @@ Desktop.ini
 *.tmp
 *.bak
 *~
+
+# Local recording notes
+/DEMO_SCRIPT.md

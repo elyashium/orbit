@@ -12,11 +12,33 @@ These numbers come from real development runs, not estimates. Every model call w
 
 \*Brief 1 also made two Firecrawl calls. Firecrawl bills in credits, so those aren't in the dollar figure.
 
-So a full campaign comes to roughly 7 to 12 cents. Each run covers planning, writing every asset, the brand checks and an edit or two. Brief 2 also tried alternatives and a repair. Reading the brand folder is a separate one-time cost and isn't included.
+So a full campaign comes to roughly 7 to 12 cents. Each run covers planning, writing every asset, the brand checks and an edit or two. Brief 2 also tried alternatives and a repair. Reading the brand folder is a separate one-time cost, covered below.
 
 Keep in mind that these runs started warm. Memories already existed and the brand prefix was already in the provider's cache, so a first-ever run would cost a bit more. Runs also vary: rerunning Brief 3 end to end with one edit (on 4 November 2026) came to $0.10 over 41 calls, because that plan had more assets.
 
 "Cached share" means the share of input tokens the provider served from its prompt cache. "Calls with a cache hit" counts calls where at least some of the prompt was cached. Embedding and Firecrawl calls aren't counted in either column.
+
+## Importing the brand
+
+Reading the brand folder happens once per brand, before any campaign. I measured a cold import of the sample brand (83 documents, 122 images) on 4 November 2026, starting from an empty `.data/` with nothing cached:
+
+| Step | Model | Calls | Input tokens | Output tokens | Cost |
+|---|---|---:|---:|---:|---:|
+| Pull rules, claims and restrictions from each document | Luna | 90 | 151,719 | 95,910 | $0.066 |
+| Check lower-ranked claims against Legal's | Sol | 3 | 13,100 | 5,449 | $0.087 |
+| Rank documents by authority | Sol | 7 | 9,870 | 2,135 | $0.046 |
+| Condense the rules every prompt carries | Luna | 21 | 54,359 | 28,834 | $0.020 |
+| Brand summary, palette and fonts | Sol | 1 | 3,781 | 856 | $0.018 |
+| Find the brand's own conflict rules | Sol | 1 | 3,097 | 600 | $0.014 |
+| Index passages for meaning search | text-embedding-3-small | 11 | 146,412 | — | $0.003 |
+| Screen images against restrictions | Luna | 7 | 13,869 | 246 | $0.002 |
+| **Total** | | **141** | **396,207** | **134,030** | **$0.256** |
+
+It took about 6½ minutes. The 141 calls include 19 that failed and were retried: 8 network drops, 8 replies cut off at the output limit (retried with more room), and 3 where a model rejected a setting, which Orbit remembers so it doesn't happen again. Failed calls that used tokens are included in the cost.
+
+Most of the cost goes to Sol, on 12 of the 141 calls. That's on purpose: those calls decide which document wins a conflict (see [DECISIONS.md](DECISIONS.md#models-and-cost)).
+
+Re-importing is much cheaper. Every step is cached by the content it read, so only changed files are read again. After this run I fixed two import bugs (see [DECISIONS.md](DECISIONS.md#where-ai-assisted-work-went-wrong)), and recompiling only re-ran the condensing step: 18 calls, $0.04.
 
 ## A typical edit
 

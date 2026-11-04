@@ -1093,9 +1093,14 @@ async function lint(c: Campaign, brand: Brand, asset: Asset, content: AssetConte
     issues.push({ severity: "warning", rule: "Brand review", message: "The brand-review model was unavailable, so only the automatic rule checks ran. Use Rewrite or Retry to re-check." });
     return issues;
   }
+  // Legal's approved wording is never a violation, whatever the judge thinks (it once flagged
+  // "Wickhold is pursuing FedRAMP Moderate authorization." as unapproved).
+  const norm = (s: string) => s.toLowerCase().replace(/[“”"'.,;:!]/g, "").replace(/\s+/g, " ").trim();
+  const approved = new Set(brand.kernel!.claims.filter((x) => x.status === "approved" || x.status === "qualified").map((x) => norm(x.text)));
   for (const i of judged.issues ?? []) {
     if (sources.strictness === "relaxed" && i.severity !== "error") continue; // relaxed: only real problems
     if (!i.quote || !text.toLowerCase().includes(i.quote.toLowerCase().slice(0, 40))) continue; // must point at real text
+    if (approved.has(norm(i.quote))) continue;
     issues.push({ severity: i.severity === "error" ? "error" : "warning", rule: i.rule, message: `${i.message} — “${i.quote.slice(0, 80)}”` });
   }
   return issues;

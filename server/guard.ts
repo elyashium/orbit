@@ -106,7 +106,10 @@ const keyTerms = (s: string) => new Set(words(s).map((w) => w.replace(/[.%$]+$/,
  * cleared ("We're FedRAMP authorized" vs the not-cleared "FedRAMP authorized"). Returns the clash.
  */
 export function claimConflict(brand: Brand, text: string): { text: string; status: string; doc?: string } | null {
-  const want = keyTerms(text);
+  // The brand's own name is in almost every claim, so it says nothing about whether two claims match.
+  const own = keyTerms(brand.kernel?.brandName ?? "");
+  const terms = (s: string) => new Set([...keyTerms(s)].filter((w) => !own.has(w)));
+  const want = terms(text);
   if (!want.size) return null;
   // A banned phrase inside it ("FedRAMP certified") settles it.
   const lower = text.toLowerCase();
@@ -118,15 +121,24 @@ export function claimConflict(brand: Brand, text: string): { text: string; statu
   // shares most of its words with the banned "has FedRAMP authorization" but is the approved line.
   for (const cl of brand.kernel?.claims ?? []) {
     if (cl.status !== "approved" && cl.status !== "qualified") continue;
-    const ok = keyTerms(cl.text);
+    const ok = terms(cl.text);
     if (ok.size && overlap(ok, want) / Math.max(ok.size, want.size) >= 0.8) return null;
   }
   for (const cl of brand.kernel?.claims ?? []) {
     if (!["banned", "expired", "not_cleared"].includes(cl.status)) continue;
-    const bad = keyTerms(cl.text);
-    if (!bad.size) continue;
-    const shared = overlap(bad, want);
-    if (shared / bad.size >= 0.75 && shared / want.size >= 0.6) return { text: cl.text, status: cl.status, doc: cl.sources[0]?.doc };
+    // "authorized or certified" bans each word on its own.
+    for (const variant of eitherWord(cl.text)) {
+      const bad = terms(variant);
+      if (!bad.size) continue;
+      const shared = overlap(bad, want);
+      if (shared / bad.size >= 0.75 && shared / want.size >= 0.6) return { text: cl.text, status: cl.status, doc: cl.sources[0]?.doc };
+    }
   }
   return null;
+}
+
+/** "X is authorized or certified" → ["X is authorized", "X is certified"]. */
+function eitherWord(text: string): string[] {
+  const m = text.match(/\b(\w+) or (\w+)\b/);
+  return m ? [text.replace(m[0], m[1]), text.replace(m[0], m[2])] : [text];
 }

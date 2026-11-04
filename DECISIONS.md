@@ -75,7 +75,23 @@ Things I chose not to build, and why:
 
 ## Models and cost
 
-There are three model roles: fast (extraction, checks, memory), smart (planning and chat routing) and writer (writing and edits). The model IDs are in `.env.example` and recorded in every trace, and you can swap any role without touching the code. For the take-home, use the supplied OpenAI key and endpoint.
+Every call names a role, not a model. Each role maps to one model in `.env.example`, and the model actually used is recorded in every trace. You can swap a role's model without touching the code.
+
+| Role | Model | Price per 1M tokens (in / out) | Used for |
+|---|---|---|---|
+| fast | `gpt-6-luna` | $0.10 / $0.50 | Pulling rules out of each document, screening images, merging lists, brand checks on every asset, picking images, reading research pages, memory checks |
+| smart | `gpt-6.1-sol` | $2 / $10 | Ranking documents by authority, finding the brand's own conflict rules, settling claims, the brand summary, planning, the chat agent, brand questions |
+| writer | `gpt-6.1-terra` | $1 / $5 | Writing assets, edits, repairs and alternatives |
+| embeddings | `text-embedding-3-small` (512 dims) | $0.02 | Searching brand passages by meaning |
+
+Why each one:
+
+- **Luna for the bulk work.** Importing a brand means hundreds of small, narrow jobs: read this chunk, return these fields as JSON. Checks also run on every asset and after every edit. Luna is 10× cheaper than Terra and 20× cheaper than Sol, and these jobs don't need much judgement. Its slips also get contained: every extracted rule carries a quote from its source, a word limit or banned phrase is only enforced if it actually appears in that quote, and the checks themselves run in code where they can.
+- **Sol for the few calls where a mistake spreads.** If a document's authority is ranked wrong, a retired claim can beat a legal note in every asset that follows. A bad plan wastes every asset written from it, and the chat agent decides whether a message is an edit, a question or an approval. These are a handful of calls per campaign, so paying for the best judgement costs little in total.
+- **Terra for writing.** Writing produces the most output tokens, so output price matters most here, and Terra costs half what Sol does. It's also the model in the lineup meant for writing. Brand voice comes mostly from the cached brand prefix and the writing samples, not from extra model size.
+- **One model for everything** would either be cheap with weaker plans and conflict handling (Luna), or cost several times more for no gain on extraction and checks (Sol).
+
+For the take-home, use the supplied OpenAI key and endpoint.
 
 Every prompt starts with the same brand prefix, so the provider can cache it. Cache use is measured from what the provider actually returns, not assumed. [COSTS.md](COSTS.md) has the real numbers.
 
@@ -92,13 +108,31 @@ A few bugs that changed how I built things:
 - **Chat said no images were flagged while the brand kit showed ten blocked files.** Retrieval was searching document text instead of the live image records. Giving chat the actual records fixed it, and a live test checks every blocked filename.
 - **Dictation broke on the sample brand.** The speech service rejects key terms containing commas, and the brand's name in its own brief is "Wickhold, Inc.". Terms are now split on commas and semicolons, and if the service still rejects them, Orbit retries without key terms instead of failing.
 - **Odd-question testing found three more.** A two-part question got answered three times, because a code safety net added its own lookup on top of the model's. An edit that changed nothing was reported as "updated". And asking "what do you remember about me?" got "nothing", because the chat agent couldn't see saved memory. All three are fixed and covered by `scripts/test-weird-questions.mjs`.
+- **A cold import from scratch found three more.** Earlier runs had reused cached results, which hid these bugs:
+  - The import dropped every brand restriction from the summary that starts each prompt. Merging 80 restrictions made the cheap model run on until it hit its output limit, the third try returned an empty list, and the code accepted it. Now an empty or failed merge keeps the original items.
+  - The old 2024 guidelines were treated as current. The model had correctly called them superseded, but my code only accepts that with evidence, and it only looked for evidence in a few retrieved passages. The 2026 guidelines say "replace the 2024 guidelines in full" in their opening line, which retrieval missed. The check now also reads each document's opening.
+  - A figure could lose its required qualifier without anything catching it. Writers were told to keep qualifiers, but no code checked it. There's now a check that a qualified claim and its qualifier sit in the same sentence.
 
 The pattern across these: more prompting usually wasn't the fix. Either the model was missing the right state, or my own glue code caused the mistake.
 
 ## What I left out, and what I'd do with two more weeks
 
-There's no publishing, no scheduling and no full visual check of images. The semantic checker still flags some valid wording, and local storage hasn't been tested under heavy concurrent use.
+Left out on purpose: publishing and scheduling (the assignment stops at reviewable assets), and accounts (it's a local, single-user tool). Known rough edges: the semantic checker still flags some valid wording, and local JSON storage hasn't been tested under heavy concurrent use.
 
-**Week one:** build a held-out set of unrelated brands, and label cases for contradictions, permissions and edit isolation. Run the offline checks in CI, test provider failures and restarts mid-generation, and measure how often the checker raises false alarms before adding any more rules.
+These were in my plan but didn't make the cut. With two more weeks, this is what I'd build:
 
-**Week two:** add a visual review for shortlisted images, link guidance cards straight to their sources, split the frontend bundle, reconcile trace costs with the real invoice, and do a clean-machine run before recording the walkthrough.
+**Week one: trust the output more.**
+
+- **Look at the images.** Image choice uses metadata only right now. I'd have a vision model check the two or three shortlisted images per asset for things metadata hides: out-of-date text on the image, a product screenshot showing an "early access" badge, a person who has left the company.
+- **Grade the brand rules against the brand's own examples.** Brand folders often include "do this / not this" examples. Running every extracted rule against them would show which rules miss bad examples or wrongly flag good ones, before any campaign is written.
+- **One test command and CI.** Fold the separate check scripts into `npm test`. Add a test that fails if the sample brand's names ever show up in runtime code, and a set of unrelated test brands with labelled cases for contradictions, permissions and edit isolation.
+- **Measure false alarms.** Count how often the checker flags wording that's actually fine, and fix that before adding more rules.
+
+**Week two: make it nicer to work in.**
+
+- **Rule highlights inside the previews.** Underline the exact words that break a rule, show the rule and its source when you hover, and offer one-click fixes where the fix is certain (like swapping a retired product name).
+- **A timeline view of the plan.** Campaigns happen in order: the customer email goes out a day before the prospect email, and some assets have embargo dates. A date axis shows this better than a list.
+- **Previews in the brand's own colours and fonts.** The colours and fonts are already pulled from the brand docs. Using them in previews would make assets look like the brand instead of like Orbit.
+- **Learn from edits.** If you shorten the opening of every LinkedIn post, Orbit should suggest saving that as a preference. It would show which edits it's based on and only save it if you agree.
+- **Notes for document owners.** When one document overrules another, draft a short note to the owner of the losing document so the brand folder gets fixed at the source. The sample brand's own guidelines ask for this.
+- **Housekeeping:** test provider failures and restarts mid-generation, split the frontend bundle, and check trace costs against a real invoice.
