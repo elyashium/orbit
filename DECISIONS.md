@@ -22,9 +22,26 @@ Conflicting limits, retired wording and unapproved claims become explicit rules,
 
 Images get their own records: filename, status, reason and any usage limits. A photo cleared "for events only" is a permissions question, not a bad photo. Chat answers about images read those exact records. An early version tried to rebuild the image list from document text and got it wrong (more on that below). Screening uses metadata; Orbit doesn't visually inspect every image.
 
-## A small agent with clear steps
+## A small agent with clear steps, on LangGraph
 
 The chat agent picks tools, and the server makes the actual changes. A campaign moves through intake, questions if needed, a proposed plan, approval, writing, and review. Approval is tied to a specific plan revision. "Looks good, but don't write yet" doesn't start writing, and neither does asking a question.
+
+Each chat message runs as a small LangGraph graph (`server/turn.ts`):
+
+```text
+intercept → recall → decide → remember → guard → act
+```
+
+- **intercept** settles a "yes" or "no" to a pending confirmation without a model call.
+- **recall** reads memory from LangGraph's store.
+- **decide** is the one model call that replies and picks tools.
+- **remember** saves what's worth keeping.
+- **guard** is the code-side safety net and confirmations.
+- **act** runs the tools.
+
+I used LangGraph for its two pieces of state, not for any agent magic. The **checkpointer** saves the turn after every step, per campaign. If the server restarts halfway through a reply, the turn picks up from the last finished step instead of the old "sorry, I was interrupted, send it again". The **store** is where long-term memory lives (below). Both sit in one SQLite file. I ported LangGraph's SQLite checkpointer to Node's built-in `node:sqlite`, because the official one needs a native module, and newer npm versions block the install scripts that build it. That would break "runs with one command" on a reviewer's machine.
+
+A turn that stopped while its tools were running is not re-run. Tools change the campaign (they write assets, change the plan), so running one twice isn't safe. Those steps are marked as interrupted instead.
 
 Planning questions only come up when the answer would change the plan, and each one comes with a recommended answer. That's the model's judgement, not a calibrated score. Saved preferences and past campaigns cut down on repeat questions, and you can see both.
 
@@ -36,42 +53,57 @@ An edit picks one asset, sends that asset plus the context it needs, and saves a
 
 ## Memory
 
-The assignment asks for "memory that keeps the right things". In practice that means three different jobs, and Orbit keeps them separate.
+The assignment asks for "memory that keeps the right things" and that forgets what isn't worth keeping. In practice that's several jobs, and Orbit keeps them apart. Long-term memory sits in LangGraph's store, in namespaces:
 
-**Within a campaign.** The campaign is its own memory. Plan revisions, assets, answers, research and decisions are all saved as structured state, and every turn sees the current state plus the last six messages. I didn't build a rolling summary of the chat. Anything that matters is already in the state, and that's more reliable than a summary of a conversation about it.
+| Namespace | What's in it | Where it's used |
+|---|---|---|
+| `memories / you` | Your preferences for every brand ("British spelling") | Every prompt, every brand |
+| `memories / brand / <id>` | The brand's preferences, writing samples, don't-flag exceptions | That brand's prompts. A channel preference only reaches that channel's writer |
+| `memories / campaign / <id>` | Notes for one campaign ("no pricing in this one") | Everything in that campaign. Removed when the campaign is deleted |
+| `digests / <brand>` | A short summary of each campaign: audiences, mix, conflicts corrected, your edits | The planner gets the 3 most similar to the new brief |
+| `events / <memory>` | Every change to a memory | The history shown in the memory panel |
 
-**Across campaigns, per brand.** Three kinds of saved memory:
+**Within a campaign.** The campaign's structured state is its memory: plan revisions, assets, answers, research. Each turn also sees the last six messages, now 300 characters each instead of 60. The real fix, though, is **campaign notes**. "Don't mention pricing in this campaign" isn't a lasting preference, and it may not change the plan, so it used to vanish once it scrolled out of the recent messages. Now the agent saves it as a note, shows it in the chat, and every later step in that campaign sees it. A live test checks that a note is still followed after it has scrolled out of the recent messages, and that it never reaches another campaign.
 
-- *Preferences*: "keep LinkedIn posts under 80 words", "write as the founder". Orbit saves these when you say "from now on" or "always", or when you tick "remember" on a planning answer.
-- *Writing samples*: posts or emails you like. The writer copies their rhythm, never their content or claims.
-- *Don't-flag exceptions*: checks you've told it to stop raising.
+**Across campaigns.** The agent saves a preference when you say "from now on", "always" or "never", or when you tick "remember" on an answer. It decides two things about each one:
+- **Channel.** A LinkedIn length limit only goes to the LinkedIn writer, not the email writer.
+- **Level.** Most preferences belong to the brand. "For every brand I work on" makes it yours, so it follows you across brands.
 
-Preferences and samples go into every prompt for that brand, right after the brand kernel. Exceptions only go to the checker. The planner also gets one-line summaries of your last four campaigns (audiences, asset mix, your answers), so it can say "same audience as last time" instead of asking again.
+**Learning from what you do, not just what you say.** When a campaign finishes writing, a background step (`server/reflect.ts`, a second small LangGraph graph) runs. It's like Letta's "sleep-time" memory work: it never slows a reply.
+- It saves the campaign's summary.
+- Then one cheap model call reads your edits, dismissed checks and messages, and suggests up to three preferences. Each needs at least two signals and shows its evidence. In the test, three edits that shortened LinkedIn openings became "Keep the opening hook under 10 words (LinkedIn)", citing all three edits.
+- Suggestions show up when you start your next campaign, with Keep and No thanks buttons. **Nothing is learned silently.** A turned-down suggestion is archived and never suggested again. Silent learning is how memory tools pick up wrong habits, so a person stays in charge.
 
-**What doesn't go into memory.** Brand facts live in the kernel and get rebuilt from documents. If a chat could quietly save "we're FedRAMP authorized" as a memory, memory would become a way around Legal. One-off details like launch dates stay with their campaign.
+**Changing your mind (Mem0's pattern).** Each new preference or note is checked against the existing ones by a small model call: add it, replace one, or skip it as a repeat. "Under 80 words" replaces "under 120 words" instead of sitting next to it. The chat says "Updated: ~~under 120~~ → under 80". If the check fails, the memory is saved anyway, so it's never lost.
 
-Everything saved is visible in "What Orbit remembers", with where it came from. You can edit it, switch it off or delete it.
+**Forgetting, without deleting (Zep's pattern).** Nothing is deleted unless you choose Forget. A memory is switched off, replaced or archived, and keeps its history. Three signals mark a memory as needing a look:
+- **It conflicts with the brand.** It names something the brand now restricts, like a retired product name after a re-import. This is checked every time memory is listed, so it's never out of date.
+- **You keep editing against it.** The reflection step notices when your edits go the opposite way from a saved preference.
+- **It's stale.** A channel preference that didn't apply to any of your last five campaigns.
+
+**What doesn't go into memory.** Brand facts live in the kernel, rebuilt from documents. If a chat could quietly save "we're FedRAMP authorized" as a memory, memory would become a way around Legal.
+
+**You can see all of it.** The plan and each asset show "Remembered" chips: the exact memories they were written with, recorded on that revision. The memory panel groups suggestions, campaign notes, your preferences and the brand's. Each memory shows its channel, how many campaigns it was used in, any review flag, and its full history.
 
 ### How this compares with what others do
 
-Most production agents now split memory the same way: short-term memory (the current thread's context) and long-term memory (stored outside the model and pulled in when needed). The long-term side comes in a few common forms:
+Most production agents split memory into short-term (the thread) and long-term (stored outside the model). Orbit borrows from each of these:
 
-- **Explicit, user-visible memories.** ChatGPT's saved memories and Claude's memory work this way: the assistant saves facts and preferences, and you can view and delete them. Orbit's memory panel follows this pattern.
-- **Extract, then consolidate.** Mem0 is the best-known example. Each new memory is compared with similar existing ones, then added, used to update an old one, used to delete one, or dropped. Without this step, memory fills up with contradictions.
-- **Invalidate instead of delete.** Temporal knowledge graphs like Zep's Graphiti mark old facts as no longer valid instead of erasing them, so you can still see the history.
-- **Agent-managed tiers.** MemGPT/Letta keeps a small core memory always in context (the agent edits it itself) and a larger archive it searches.
-- **Search over past conversations.** ChatGPT and Claude can both pull in relevant bits of earlier chats.
-- **Memory types.** LangChain's LangMem names three: semantic (facts), episodic (past experiences) and procedural (how to behave).
+- **LangGraph** keeps thread state in a checkpointer and long-term memory in a namespaced store. Orbit uses both directly.
+- **ChatGPT and Claude** keep saved memories you can see and edit. Orbit's panel follows that.
+- **Mem0** consolidates: each new memory adds, updates or is skipped against existing ones.
+- **Zep / Graphiti** switches old facts off instead of erasing them, and keeps the history.
+- **Letta** does memory work in the background ("sleep-time compute") and keeps a small core memory always in context.
+- **LangMem** names three memory types:
+  - semantic: the brand kernel, deliberately kept outside memory
+  - episodic: campaign summaries
+  - procedural: preferences and samples
 
-Here's where Orbit lands. Preferences and samples are procedural memory, past-campaign summaries are episodic, and the brand kernel holds the semantic facts. It's kept out of memory on purpose, because brand facts need a source and an owner.
+Things I chose not to build:
 
-Until this round, Orbit only removed exact duplicates. So "keep LinkedIn posts under 120 words" followed later by "under 80 words" left two active, contradictory preferences. Now each new preference goes through a small fast-model check against the existing ones: add it, replace an old one, or skip it as a repeat. A replaced preference is switched off and linked to the new one, not deleted (the Zep idea). The chat says "Updated: ~~under 120 words~~ → under 80 words", and you can switch the old one back on. If the check fails, the preference is saved anyway; it's never lost.
-
-Things I chose not to build, and why:
-
-- **No embedding search over memories.** A brand has a handful of preferences. They fit in the cached prefix for almost nothing, and retrieval would add a way to miss one. Past about 30 preferences, I'd retrieve the relevant ones by channel and topic.
-- **No search over old chat transcripts.** Past campaigns are summarized from their structured plans, which is more accurate than re-reading a chat.
-- **No silent memory writes from every message.** Memories are saved only for durable signals ("from now on", "always", "never") or when you explicitly tick "remember". A test checks that "the launch is March 3rd" doesn't become a memory.
+- **No embedding search over memories.** A brand has a handful of preferences. They fit in the cached prefix for almost nothing, and retrieval would add a way to miss one. Campaign summaries are ranked by word overlap with the brief, which is enough at this size. Past a few dozen, I'd add embeddings to the store's search.
+- **No search over old chat transcripts.** Campaign summaries are built from structured plans and edits, which is more accurate than re-reading a chat.
+- **No silent memory writes.** Preferences need a durable signal or your OK. "The launch is March 3rd" becomes a note for that campaign, never a lasting preference, and a test checks that.
 
 ## Models and cost
 
@@ -97,7 +129,7 @@ Every prompt starts with the same brand prefix, so the provider can cache it. Ca
 
 ## What I removed
 
-Early on I added optional Supabase accounts so Orbit could be hosted for several users. The assignment is a single-user tool that runs locally, so that code was just adding risk: an auth layer, ownership checks on every route, a second storage path and an extra dependency, none of which anyone would use. I took it all out. Orbit now stores everything in local JSON files. The server listens on localhost and turns away requests from other websites.
+Early on I added optional Supabase accounts so Orbit could be hosted for several users. The assignment is a single-user tool that runs locally, so that code was just adding risk: an auth layer, ownership checks on every route, a second storage path and an extra dependency, none of which anyone would use. I took it all out. Orbit stores brands and campaigns in local JSON files, and memory plus the agent's turn checkpoints in one local SQLite file. The server listens on localhost and turns away requests from other websites.
 
 ## Where AI-assisted work went wrong
 
@@ -112,6 +144,18 @@ A few bugs that changed how I built things:
   - The import dropped every brand restriction from the summary that starts each prompt. Merging 80 restrictions made the cheap model run on until it hit its output limit, the third try returned an empty list, and the code accepted it. Now an empty or failed merge keeps the original items.
   - The old 2024 guidelines were treated as current. The model had correctly called them superseded, but my code only accepts that with evidence, and it only looked for evidence in a few retrieved passages. The 2026 guidelines say "replace the 2024 guidelines in full" in their opening line, which retrieval missed. The check now also reads each document's opening.
   - A figure could lose its required qualifier without anything catching it. Writers were told to keep qualifiers, but no code checked it. There's now a check that a qualified claim and its qualifier sit in the same sentence.
+- **A full test run found three more.**
+  - Pasting Brief 1 got "there aren't any written assets yet" instead of a plan. A safety net for "shorten the post" before anything is written also matched the 1,600-word brief, since it says "make … the email" many times. That bug had been there since the first commit. It now only applies to short messages.
+  - Reflection counted an edit and the chat message asking for it as two signals, so a single edit could become a suggestion. Now only actions count: edits and dismissed checks.
+  - A pending suggestion was offered at the start of every new campaign, even before "write me a poem". Now each one is offered once and then waits in the memory panel.
+  - A LinkedIn post shipped with "[Launch post URL]" in it. The checker asked for a link that doesn't exist, and the repair step made one up. Repairs may no longer add placeholders; if a patch adds one, Orbit rewrites the asset instead.
+  - The brand checker (the cheap model) raised false alarms:
+    - it reported "No violation: …" as an error
+    - it called a 34-character subject "49 characters, over the limit"
+    - it treated plain product descriptions as unapproved claims
+
+    Now non-findings are dropped and counting is left to the code, which already checks every limit exactly. The checker also gets a definition of a claim: a figure, a certification, a customer, a comparison or a guarantee.
+  - The checker also flagged documented product behaviour ("the gateway fails closed", `defaultAction: deny`) as unapproved. The writer had seen the product docs, but the checker hadn't. It now gets the brand passages behind what the asset says. On Brief 1 that took flagged assets from 4 of 11 to 2. One of the two is fair (announcing GA without the date the brief ties it to). The other is still a false alarm: the 4-passage lookup missed the release notes.
 
 The pattern across these: more prompting usually wasn't the fix. Either the model was missing the right state, or my own glue code caused the mistake.
 
@@ -133,6 +177,5 @@ These were in my plan but didn't make the cut. With two more weeks, this is what
 - **Rule highlights inside the previews.** Underline the exact words that break a rule, show the rule and its source when you hover, and offer one-click fixes where the fix is certain (like swapping a retired product name).
 - **A timeline view of the plan.** Campaigns happen in order: the customer email goes out a day before the prospect email, and some assets have embargo dates. A date axis shows this better than a list.
 - **Previews in the brand's own colours and fonts.** The colours and fonts are already pulled from the brand docs. Using them in previews would make assets look like the brand instead of like Orbit.
-- **Learn from edits.** If you shorten the opening of every LinkedIn post, Orbit should suggest saving that as a preference. It would show which edits it's based on and only save it if you agree.
 - **Notes for document owners.** When one document overrules another, draft a short note to the owner of the losing document so the brand folder gets fixed at the source. The sample brand's own guidelines ask for this.
-- **Housekeeping:** test provider failures and restarts mid-generation, split the frontend bundle, and check trace costs against a real invoice.
+- **Housekeeping:** move brands and campaigns into the same SQLite file as memory (they're still JSON files rewritten on each save), test provider failures and restarts mid-generation, split the frontend bundle, and check trace costs against a real invoice.

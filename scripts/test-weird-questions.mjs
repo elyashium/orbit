@@ -125,7 +125,7 @@ if (!process.env.WEIRD_ONLY || process.env.WEIRD_ONLY === "memory") {
   await ask("From now on, always keep LinkedIn posts under 120 words.");
   const second = await ask("Change of plan: from now on keep LinkedIn posts under 80 words.");
   const mems = (await api("GET", `/brands/${brand.id}/memories`)).filter((m) => !memoriesBefore.has(m.id));
-  const active = mems.filter((m) => m.active && /linkedin/i.test(m.text) && /\d+\s*words/i.test(m.text));
+  const active = mems.filter((m) => m.status === "active" && /linkedin/i.test(m.text) && /\d+\s*words/i.test(m.text));
   const card = second.messages.find((m) => m.card?.type === "memory")?.card;
   let error = "";
   try {
@@ -140,12 +140,13 @@ if (!process.env.WEIRD_ONLY || process.env.WEIRD_ONLY === "memory") {
   const recall = await ask("What do you remember about my preferences?");
   const recallText = recall.messages.filter((m) => m.role === "assistant").map((m) => m.text).join(" ");
   if (!/80/.test(recallText)) (error ||= `recall didn't mention the saved preference: "${recallText}"`), failures++;
-  console.log(`${error ? "FAIL" : "PASS"} [memory] changed preference replaces the old one; recall: "${recallText.slice(0, 200)}"\n  → ${mems.map((m) => `${m.active ? "on " : "off"} ${m.text}`).join("\n    ")}${error ? `\n  ✗ ${error}` : ""}\n`);
+  console.log(`${error ? "FAIL" : "PASS"} [memory] changed preference replaces the old one; recall: "${recallText.slice(0, 200)}"\n  → ${mems.map((m) => `${m.status.padEnd(8)} ${m.text}`).join("\n    ")}${error ? `\n  ✗ ${error}` : ""}\n`);
 }
 
-// One-off details must not have become memories; then clean up everything this run created.
+// One-off details must not have become lasting preferences (a note for that campaign is right);
+// then clean up everything this run created.
 const created = (await api("GET", `/brands/${brand.id}/memories`)).filter((m) => !memoriesBefore.has(m.id));
-const deadline = created.filter((m) => /march|3rd|goes live/i.test(m.text));
+const deadline = created.filter((m) => m.kind !== "note" && /march|3rd|goes live/i.test(m.text));
 if (deadline.length) (failures++, console.log(`FAIL [one-off is not a preference] saved: ${deadline.map((m) => m.text).join(" | ")}`));
 for (const m of created) await api("DELETE", `/memories/${m.id}`);
 for (const id of campaigns) await api("DELETE", `/campaigns/${id}`).catch(() => {});

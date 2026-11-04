@@ -182,6 +182,8 @@ export interface PlannedAsset {
 
 export interface Plan {
   revision: number;
+  /** Saved memories and campaign notes the planner was given. */
+  applied?: AppliedMemory[];
   summary: string;
   objective: string;
   audiences: string[];
@@ -247,6 +249,8 @@ export interface AssetRevision {
   issues: Issue[];
   cause: "draft" | "repair" | "edit" | "undo" | "restore";
   instruction?: string;
+  /** Saved memories the writer was given for this revision. */
+  applied?: AppliedMemory[];
   hash: string;
   at: string;
   kernelVersion?: string;
@@ -273,7 +277,8 @@ export interface Message {
     | { type: "questions"; questions: Question[] }
     | { type: "plan"; revision: number }
     | { type: "edit"; assetId: string; fromRev: number; toRev: number; unchanged: number; proof: string }
-    | { type: "memory"; saved: string[]; replaced?: { from: string; to: string }[] }
+    | { type: "memory"; saved: string[]; replaced?: { from: string; to: string }[]; notes?: string[]; level?: "you" | "brand" }
+    | { type: "suggestions"; items: { id: string; text: string; evidence?: string; scope: string }[] }
     | { type: "steps"; steps: AgentStep[] }
     | { type: "guidance"; items: { title: string; detail: string; nextStep: string }[]; sources: string[] }
     | { type: "sources"; items: { url: string; title: string; date?: string }[] }
@@ -342,24 +347,85 @@ export interface Campaign {
   research: ResearchItem[];
   /** Web lookups made in chat (news, events, competitors, pasted links). */
   web?: WebNote[];
-  memoryUsed: string[];
   busy?: string; // what the agent is doing right now, shown in the UI
   createdAt: string;
 }
 
+/**
+ * Something Orbit remembers. Three levels, like a person's memory of a client:
+ * - you: how you like to work, for every brand ("British spelling")
+ * - brand: preferences, samples and don't-flag exceptions for one brand
+ * - campaign: notes that hold for one campaign only ("no pricing in this one"); they end with it
+ */
 export interface Memory {
   id: string;
-  brandId: string;
+  level: "you" | "brand" | "campaign";
+  /** Brand it belongs to (brand and campaign levels). */
+  brandId?: string;
+  /** For campaign notes, the campaign it belongs to. For others, where it was learned. */
+  campaignId?: string;
+  /** preference: applies to writing; sample: writing the marketer likes; exception: a check not to raise; note: a campaign-only instruction. */
+  kind: "preference" | "sample" | "exception" | "note";
   text: string;
+  /** "all", or the one channel it applies to (linkedin, x, email, blog, landing). */
   scope: string;
-  /** preference: applies to writing; sample: writing the marketer likes; exception: a check they've said not to raise. */
-  kind?: "preference" | "sample" | "exception";
-  origin: string; // the user message it came from
-  campaignId: string;
-  active: boolean;
-  /** Switched off because a newer preference changed it (id of the newer one). */
+  /** The message or action it came from. */
+  origin: string;
+  /**
+   * active: used in prompts. suggested: Orbit noticed it and is asking first. off: switched off by hand.
+   * replaced: a newer memory changed it. archived: retired (stale or no longer wanted). Nothing is
+   * deleted unless the marketer asks.
+   */
+  status: "active" | "suggested" | "off" | "replaced" | "archived";
   replacedBy?: string;
+  /** Why Orbit suggested it: the edits or choices it was learned from. */
+  evidence?: string;
+  /** When a suggestion was offered in chat (it's offered once; after that it waits in the memory panel). */
+  offeredAt?: string;
+  /** A reason to look at it again: it conflicts with current brand rules, you keep editing against it, or it hasn't applied in a while. */
+  review?: { kind: "conflict" | "contested" | "stale"; reason: string };
+  /** How often it has been put to use. */
+  usage?: { count: number; lastUsedAt?: string; campaigns: string[] };
   createdAt: string;
+  updatedAt?: string;
+}
+
+/** One change to a memory, kept as an append-only log so every memory has a history. */
+export interface MemoryEvent {
+  id: string;
+  memoryId: string;
+  at: string;
+  action: "created" | "suggested" | "accepted" | "dismissed" | "replaced" | "edited" | "switched_off" | "switched_on" | "archived" | "flagged" | "deleted";
+  detail?: string;
+}
+
+/** What a finished campaign taught: kept per brand so later plans can reuse the right past choices. */
+export interface CampaignDigest {
+  campaignId: string;
+  brandId: string;
+  title: string;
+  at: string;
+  /** Updated when the campaign changes after the last digest. */
+  campaignUpdatedAt: string;
+  objective: string;
+  audiences: string[];
+  mix: string;
+  tone?: string;
+  answers: string[];
+  /** Brand conflicts the plan corrected ("FedRAMP authorized" → "pursuing FedRAMP"). */
+  corrections: string[];
+  /** What the marketer changed after writing. */
+  edits: string[];
+  /** Checks the marketer dismissed. */
+  dismissed: string[];
+  /** Channels the campaign used, for knowing which memories applied. */
+  channels: string[];
+}
+
+/** A memory as it was applied to a plan or an asset (shown as a chip). */
+export interface AppliedMemory {
+  id: string;
+  text: string;
 }
 
 export interface Trace {

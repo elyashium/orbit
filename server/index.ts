@@ -2,7 +2,7 @@ import express, { type NextFunction, type Request, type Response } from "express
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
-  alternatives, applyAlternative, approve, recoverInterrupted, replanFromBrief, signOff, dismissIssue, estimatePlan, fixAsset, handleMessage, planCampaign, recheckAsset, restoreIssue,
+  alternatives, applyAlternative, approve, recoverInterrupted, replanFromBrief, say, signOff, dismissIssue, estimatePlan, fixAsset, planCampaign, recheckAsset, restoreIssue,
   restoreCampaignVersion, restyleAll, retryAsset, setStyle, undoAsset,
 } from "./agent.js";
 import { compileBrand, pendingChanges, rollbackBrand, sampleBriefs } from "./compile.js";
@@ -10,15 +10,18 @@ import { history } from "./history.js";
 import { temperatureIgnoredBy } from "./llm.js";
 import { recordBrand, recordCampaign } from "./versions.js";
 import { config, PRICES } from "./config.js";
-import { resetIndex } from "./context.js";
+import { blockedTerms, resetIndex } from "./context.js";
 import { injectionSignals, neutralize } from "./guard.js";
 import { initStore, newId, store } from "./store.js";
 import { brandHealth, overridesOf, recordOverride, type OverrideOp } from "./overrides.js";
 import { sttEnabled, transcribe } from "./speech.js";
-import { rememberPreferences } from "./memory.js";
+import { digests, memories, migrateLegacyMemories, rememberPreferences, withReview } from "./memory.js";
+import { catchUp, settleSuggestion, suggestionsCard } from "./reflect.js";
+import { forgetThread, handleMessage, resumeInterruptedTurns } from "./turn.js";
+import { closeSqlite } from "./graph/sqlite.js";
 import { subscribe } from "./live.js";
 import { htmlToMarkdown } from "./convert.js";
-import type { Brand, Campaign, Trace } from "../shared/types.js";
+import type { Brand, Campaign, Memory, Trace } from "../shared/types.js";
 
 const app = express();
 app.use(express.json({ limit: "30mb" }));
@@ -293,32 +296,67 @@ app.get("/api/brands/:id/images/:file", wrap((req, res) => {
 }));
 
 // ---------------- memory ----------------
-app.get("/api/brands/:id/memories", wrap((req, res) => res.json(store.memories(mustBrand(req.params.id).id))));
+/**
+ * Everything Orbit remembers for a brand: your memories, the brand's, and (with ?campaignId) that
+ * campaign's notes. Review flags (conflicts with brand rules, stale) are worked out on every read.
+ */
+app.get("/api/brands/:id/memories", wrap((req, res) => {
+  const brand = mustBrand(req.params.id);
+  const list = memories.list(brand.id, req.query.campaignId ? String(req.query.campaignId) : undefined);
+  res.json(brand.kernel ? withReview(list, { blocked: blockedTerms(brand), recent: digests.forBrand(brand.id) }) : list);
+}));
 
-/** Add a memory by hand: a preference, or a writing sample the marketer likes. */
+/** Add a memory by hand: a preference (yours or the brand's), a writing sample, or a campaign note. */
 app.post("/api/brands/:id/memories", wrap((req, res) => {
+  const brand = mustBrand(req.params.id);
   const text = String(req.body?.text ?? "").trim();
-  const kind = (["preference", "sample", "exception"] as const).find((k) => k === req.body?.kind) ?? "preference";
+  const kind = (["preference", "sample", "note"] as const).find((k) => k === req.body?.kind) ?? "preference";
   if (!text) return res.status(400).json({ error: "Empty memory" });
-  const m = { id: newId("mem"), brandId: mustBrand(req.params.id).id, text, kind, scope: String(req.body?.scope ?? "all"), origin: "Added in the memory panel", campaignId: "", active: true, createdAt: new Date().toISOString() };
-  store.addMemory(m);
+  const campaignId = kind === "note" ? mustCampaign(String(req.body?.campaignId)).id : undefined;
+  const level: Memory["level"] = kind === "note" ? "campaign" : req.body?.level === "you" ? "you" : "brand";
+  const scope = ["linkedin", "x", "email", "blog", "landing"].includes(req.body?.scope) ? String(req.body.scope) : "all";
+  const m: Memory = {
+    id: newId("mem"), level, brandId: level === "you" ? undefined : brand.id, campaignId, kind, text: text.slice(0, 4000),
+    scope, origin: "Added in the memory panel", status: "active", createdAt: new Date().toISOString(),
+  };
+  memories.save(m, "created", m.origin);
   res.json(m);
 }));
 const mustMemory = (id: string) => {
-  const m = store.memory(id);
+  const m = memories.get(id);
   if (!m) throw notFound("Memory");
   return m;
 };
 app.patch("/api/memories/:id", wrap((req, res) => {
   const m = mustMemory(req.params.id);
-  if (typeof req.body.text === "string") m.text = req.body.text.slice(0, 4000);
-  if (typeof req.body.active === "boolean") m.active = req.body.active;
-  if (m.active) m.replacedBy = undefined; // switched back on by hand: it's current again
-  store.saveMemory(m);
+  if (typeof req.body.text === "string" && req.body.text.trim() && req.body.text !== m.text) {
+    m.text = req.body.text.slice(0, 4000);
+    memories.save(m, "edited", m.text);
+  }
+  if (typeof req.body.scope === "string" && ["all", "linkedin", "x", "email", "blog", "landing"].includes(req.body.scope) && req.body.scope !== m.scope) {
+    m.scope = req.body.scope;
+    memories.save(m, "edited", `Now applies to: ${m.scope}`);
+  }
+  // "Keep it" on a flagged memory: the marketer looked and wants it as it is.
+  if (req.body.keep === true && m.review) {
+    m.review = undefined;
+    memories.save(m, "edited", "Kept after a review flag");
+  }
+  const status = req.body.status as Memory["status"] | undefined;
+  if (status && status !== m.status && ["active", "off", "archived"].includes(status)) {
+    const was = m.status;
+    m.status = status;
+    // Switched back on by hand: it's current again, and any review flag is settled.
+    if (status === "active") (m.replacedBy = undefined), (m.review = undefined);
+    memories.save(m, status === "active" ? "switched_on" : status === "archived" ? "archived" : "switched_off", `was ${was}`);
+  }
   res.json(m);
 }));
+/** A suggestion Orbit made from your edits: keep it, or turn it down for good. */
+app.post("/api/memories/:id/:verdict(accept|dismiss)", wrap((req, res) => res.json(settleSuggestion(mustMemory(req.params.id).id, req.params.verdict === "accept"))));
+app.get("/api/memories/:id/history", wrap((req, res) => res.json(memories.events(mustMemory(req.params.id).id))));
 app.delete("/api/memories/:id", wrap((req, res) => {
-  store.deleteMemory(mustMemory(req.params.id).id);
+  memories.remove(mustMemory(req.params.id).id);
   res.json({ ok: true });
 }));
 
@@ -356,11 +394,16 @@ app.post("/api/campaigns", wrap((req, res) => {
     assets: [],
     answers: [],
     research: [],
-    memoryUsed: [],
     createdAt: new Date().toISOString(),
   };
-  // The first message goes to the agent like any other: it may be a brief, a question, or just "hi".
-  runInBackground(c, "Thinking…", () => handleMessage(c, brief));
+  runInBackground(c, "Thinking…", async () => {
+    // Catch up on what earlier campaigns taught, then offer any suggestions before starting.
+    await catchUp(brand.id, c.id);
+    const card = suggestionsCard(brand.id);
+    if (card) say(c, `From your earlier campaigns, I noticed ${card.items.length === 1 ? "something" : "a few things"} you might want me to remember. Keep what's right:`, card);
+    // The first message goes to the agent like any other: it may be a brief, a question, or just "hi".
+    await handleMessage(c, brief);
+  });
   res.json(c);
 }));
 
@@ -407,6 +450,10 @@ app.delete("/api/campaigns/:id", wrap((req, res) => {
   const c = mustCampaign(req.params.id);
   if (c.busy || c.state === "generating") return res.status(409).json({ error: "Wait until the agent finishes before deleting." });
   store.deleteCampaign(c.id);
+  // Its notes, its lessons and its turn history go with it.
+  memories.dropCampaign(c.id);
+  digests.remove(c.brandId, c.id);
+  void forgetThread(c.id);
   res.json({ ok: true });
 }));
 
@@ -420,7 +467,7 @@ app.post("/api/campaigns/:id/messages", wrap((req, res) => {
   // so the planner already sees them.
   const remember = (Array.isArray(req.body.remember) ? req.body.remember : []).map(String).filter(Boolean);
   runInBackground(c, "Thinking…", async () => {
-    if (remember.length) await rememberPreferences(c.brandId, remember, { origin: "Answer to a planning question", campaignId: c.id });
+    if (remember.length) await rememberPreferences(c.brandId, remember.map((text: string) => ({ text })), { origin: "Answer to a planning question", campaignId: c.id });
     await handleMessage(c, text, req.body.selectedAssetId);
   });
   res.json(c);
@@ -604,11 +651,15 @@ if (existsSync("dist")) {
 }
 
 initStore();
+migrateLegacyMemories();
 // Baseline versions for anything created before version history existed.
 for (const b of store.brands()) if (b.kernel && !history(b.id).head) recordBrand(b, "Baseline");
 for (const c of store.campaigns()) recordCampaign(c);
-// Replies and writing cut off by a restart: say so, and finish the writing.
-recoverInterrupted();
+// A reply cut off by a restart resumes from its last saved step (LangGraph checkpoint). Anything
+// else cut off says so, and interrupted writing is finished.
+void resumeInterruptedTurns((c, work) => runInBackground(c, "Picking up where I left off…", work))
+  .then((resumed) => recoverInterrupted(resumed))
+  .catch((e) => (console.error("Resuming turns failed:", e), recoverInterrupted()));
 // A compile cut off by a restart picks up again (cached per-document work makes the rerun cheap).
 for (const b of store.brands())
   if (!store.isDeleted(b.id) && (b.status === "compiling" || b.status === "importing" || b.updating)) {
@@ -625,4 +676,4 @@ const server = app.listen(config.port, config.host, () => {
   console.log(`Orbit API on http://${config.host}:${config.port}`);
   if (!config.llm.apiKey) console.warn("No LLM_API_KEY set: add it to .env.local");
 });
-for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => server.close(() => process.exit(0)));
+for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => server.close(() => (closeSqlite(), process.exit(0))));

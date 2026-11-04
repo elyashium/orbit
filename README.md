@@ -29,7 +29,7 @@ npm run dev
 
 The first launch installs dependencies. Open **http://127.0.0.1:5173** (the API runs on port 8787). Import the supplied `candidate` folder, or any brand folder of your own, and wait for it to finish reading.
 
-There's no account, no database and no migration. Orbit is a single-user app on your machine, and everything it saves goes into `.data/`.
+There's no account, no database server and no migration step. Orbit is a single-user app on your machine. Everything it saves goes into `.data/`: brands and campaigns as JSON, and memory plus the agent's checkpoints in one SQLite file (Node's built-in SQLite, so nothing to install).
 
 The brand pack isn't committed. Put it in `candidate/` to run the sample-brand tests. `.gitignore` also keeps out keys, local conversations, traces and build output.
 
@@ -52,7 +52,7 @@ The mic button needs a `SARVAM_API_KEY`. It's optional; without it, the button j
 | Planning | Asks only questions that would change the plan, each with a recommended answer. Nothing gets written until you approve |
 | Workspace | Channel-style previews, live progress, guidance cards you can act on |
 | Editing | Changes one asset at a time, proves the others didn't change, keeps undo and full version history |
-| Memory | Saves your writing preferences across campaigns. You can see, edit, switch off or delete each one |
+| Memory | Your preferences (for one channel, one brand or every brand), notes for one campaign, and suggestions it learns from your edits. You can see, edit, scope, switch off or archive each one, with its history |
 | Research | Web search and page reading through Firecrawl, kept separate from what the brand documents say |
 | Inspector | Every model call with its payload, tokens, cache hits and cost |
 
@@ -60,12 +60,14 @@ It reads Markdown, text, PDF, DOCX and HTML, plus JSON or CSV image metadata. No
 
 ## How it works
 
-React and Vite on the front, Express on the back, TypeScript throughout, and JSON files for storage.
+React and Vite on the front, Express on the back, TypeScript throughout. The chat agent is a LangGraph graph, with a checkpointer and memory store on SQLite.
 
 ```text
 Brand folder → extract + settle conflicts → versioned brand kernel
 Brief + memory + evidence → proposed plan → approval → write + check
+Chat message → intercept → recall → decide → remember → guard → act   (LangGraph, checkpointed)
 Chat edit → one asset revision → check the other assets are unchanged
+Finished campaign → summary + suggested preferences (background, waits for your OK)
 Every model call → trace → Inspector + cost ledger
 ```
 
@@ -73,13 +75,22 @@ The short version: Orbit compiles the brand once into a small set of rules and c
 
 ## Memory
 
-There are three kinds of memory, and each is kept apart on purpose:
+Memory is kept at three levels, and each is kept apart on purpose:
 
-- **Within a campaign:** the campaign itself is the memory. The plan, assets, revisions, answers and research are saved as structured state, and each turn sees that state plus the last few messages. Orbit never tries to re-read a long chat.
-- **Across campaigns:** durable preferences ("keep LinkedIn posts under 80 words"), writing samples you like, and checks you've said not to raise again. These go into every new campaign for that brand. The planner also sees short summaries of your last few campaigns so it doesn't ask the same questions twice.
-- **Brand knowledge:** this never goes into memory. It lives in the brand kernel, which is rebuilt from your documents.
+- **This campaign:** the plan, assets, revisions and answers, plus **campaign notes**. These are things you said that only apply here ("no pricing in this one"). They stay in force for the whole campaign, even after they've scrolled out of the recent messages, and they end with it.
+- **This brand:** preferences ("keep LinkedIn posts under 80 words"), writing samples you like, and checks you've said not to raise. A channel preference only reaches that channel's writer.
+- **You:** preferences that follow you to every brand ("British spelling").
 
-When you change your mind about a preference, Orbit replaces the old one instead of keeping both. The old one is switched off, not deleted, so you can see what happened and undo it. One-off details like a launch date stay in the campaign. More on this, and how it compares with tools like ChatGPT memory and Mem0, in [DECISIONS.md](DECISIONS.md#memory).
+Brand facts never go into memory. They live in the brand kernel, rebuilt from your documents, so a chat can't quietly get around Legal.
+
+How it keeps the right things:
+- **It changes instead of piling up.** "Under 80 words" replaces "under 120 words". The old one is switched off, not deleted.
+- **It learns from your edits, but asks first.** After a campaign, it looks at what you changed and suggests up to three preferences, each with its evidence. You keep or decline each one.
+- **It flags memories worth a second look.** That's one that now conflicts with the brand's rules, one you keep editing against, or a channel preference that hasn't applied in your last five campaigns.
+- **Past campaigns are picked by relevance.** The planner sees the three most like your new brief.
+- **A cut-off reply resumes.** Each chat turn is checkpointed with LangGraph, so a restart picks up the reply from the last finished step.
+
+Plans and assets show the memories they were written with, as chips. "What Orbit remembers" has all of it, with each memory's history. More, and how it compares with LangGraph, Mem0, Zep and Letta, in [DECISIONS.md](DECISIONS.md#memory).
 
 ## Checks
 
@@ -89,6 +100,7 @@ npm run build
 npx tsx scripts/test-response-rendering.tsx
 npx tsx scripts/test-recovery.ts
 npx tsx scripts/test-speech.ts
+npx tsx scripts/test-memory.ts
 ```
 
 With the sample brand compiled, also run `npx tsx scripts/test-guardrails.ts` and `npx tsx scripts/test-markdown.tsx`.
@@ -97,7 +109,15 @@ With `npm run dev` running (these make real model calls and cost a few cents):
 
 - `node scripts/smoke.mjs brief-3` covers planning, approval, writing and one isolated edit.
 - `node scripts/test-edge-conversations.mjs` covers tricky conversations.
+- `node scripts/test-memory-live.mjs` covers memory through real chat turns: channel and every-brand preferences, a campaign note that outlives the recent messages and stays out of other campaigns.
 - `node scripts/test-weird-questions.mjs` covers odd and adversarial messages: prompt injection in a brief, requests for the system prompt, invented facts, Hinglish, emoji-only messages, impersonating another brand, defaming a competitor, impossible dates, banned headlines, scheduling and images, cost questions, and memory updates.
 - `node scripts/test-image-questions-live.mjs` checks the image answers.
+- `node scripts/test-memory-journey.mjs` runs memory across campaigns end to end. It writes a campaign, makes three edits in the same direction, then starts a second campaign. The second campaign should offer a suggestion with its evidence. Once you keep it, it should reach that channel's writers and no others; this is checked in the real prompts.
+
+After any of these, `npx tsx scripts/audit-agent.ts` checks the agent's own records (no model calls):
+- every chat turn's path through the graph, and that none is left half-done
+- that each tool led to the model call it should have
+- that memory reached the right prompts
+- failures, prices, cache use and latency for every model call
 
 The logo and cover are editable SVGs in [docs/assets](docs/assets).

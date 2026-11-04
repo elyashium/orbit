@@ -155,7 +155,7 @@ export function App() {
 
   const loadBrandSide = useCallback((b: Brand) => {
     void api.campaigns(b.id).then(setCampaigns);
-    void api.memories(b.id).then((m) => setMemoryCount(m.filter((x) => x.active).length));
+    void api.memories(b.id).then((m) => setMemoryCount(m.filter((x) => x.status === "active").length));
     void api.briefs(b.id).then(setBriefs);
   }, []);
   useEffect(() => {
@@ -215,7 +215,7 @@ export function App() {
   );
   const modals = (
     <>
-      {showMemory && brand && <MemoryDrawer brandId={brand.id} onClose={() => setShowMemory(false)} onChange={() => loadBrandSide(brand)} />}
+      {showMemory && brand && <MemoryDrawer brandId={brand.id} campaign={campaign ?? undefined} onClose={() => setShowMemory(false)} onChange={() => loadBrandSide(brand)} />}
       {showBrand && (
         <BrandSetup
           brands={brands}
@@ -311,7 +311,7 @@ export function App() {
           reloadMemory={() => loadBrandSide(brand)}
           guard={guard}
           onDelete={() =>
-            confirm(`Delete "${campaign.title}"? Saved preferences are kept.`) &&
+            confirm(`Delete "${campaign.title}"? Its campaign notes go with it; saved preferences are kept.`) &&
             void guard(async () => {
               await api.deleteCampaign(campaign.id);
               setCampaigns((cs) => cs.filter((x) => x.id !== campaign.id));

@@ -120,6 +120,12 @@ export function PlanView({ campaign, onApprove, onStyle, onRestyle, busy }: Prop
             </div>
           )}
           {plan.audiences.length > 0 && <div className="aud-chips">{plan.audiences.map((x, i) => <span key={i} className="aud">{str(x)}</span>)}</div>}
+          {(plan.applied?.length ?? 0) > 0 && (
+            <div className="applied-chips" title="Saved preferences and campaign notes the planner was given">
+              <span className="ps-label">REMEMBERED</span>
+              {plan.applied!.map((m) => <span key={m.id} className="applied">{m.text}</span>)}
+            </div>
+          )}
         </div>
         {!approved && (
           <div className="approve-box">

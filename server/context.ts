@@ -5,7 +5,8 @@ import { config } from "./config.js";
 import { meaningSearchOn, nearest } from "./embed.js";
 import { copiesInternal, isInternalDoc, neutralize } from "./guard.js";
 import { store } from "./store.js";
-import type { AssetContent, Brand, Chunk, Claim, Issue, PlannedAsset, Rule } from "../shared/types.js";
+import { activeMemories } from "./memory.js";
+import type { AssetContent, Brand, Chunk, Claim, Issue, Memory, PlannedAsset, Rule } from "../shared/types.js";
 
 /**
  * Context lanes. Every prompt is assembled from the same pieces, most stable first:
@@ -314,24 +315,38 @@ export async function evidenceLane(brand: Brand, query: string, k = 6, budget = 
 }
 
 /**
- * The marketer's saved preferences and writing samples. Exceptions (checks they've said not to
- * raise) are for the checker, not the writer, so they're left out here.
+ * The marketer's saved preferences and writing samples, yours and the brand's. Writers get only
+ * those for their channel; the planner (no platform) gets all of them, labelled by channel.
+ * Exceptions (checks not to raise) are for the checker, and campaign notes go in the campaign
+ * section, so neither is here.
  */
-export function memoryLane(brand: Brand): string {
-  const mems = store.memories(brand.id).filter((m) => m.active);
-  const prefs = mems.filter((m) => !m.kind || m.kind === "preference");
+export function memoryLane(brand: Brand, platform?: string): string {
+  const mems = activeMemories(brand.id, { platform, kinds: ["preference", "sample"] });
+  const prefs = mems.filter((m) => m.kind === "preference");
   const samples = mems.filter((m) => m.kind === "sample");
+  const label = (m: Memory) => (m.scope !== "all" && !platform ? ` (${m.scope} only)` : "");
   return [
-    prefs.length ? `## Marketer's saved preferences (apply unless they break brand rules)\n${prefs.map((m) => `- ${m.text}`).join("\n")}` : "",
+    prefs.length ? `## Marketer's saved preferences (apply unless they break brand rules)\n${prefs.map((m) => `- ${m.text}${label(m)}`).join("\n")}` : "",
     samples.length
       ? `## Writing the marketer likes (match its rhythm, specificity and directness; never copy its content or claims)\n${samples.slice(-3).map((m) => `---\n${clip(m.text, 220)}`).join("\n")}`
       : "",
   ].filter(Boolean).join("\n\n");
 }
 
+/** The memories memoryLane puts in a prompt, for showing as chips and counting use. */
+export function memoriesFor(brand: Brand, platform?: string, campaignId?: string): Memory[] {
+  return [...activeMemories(brand.id, { platform, kinds: ["preference", "sample"] }), ...(campaignId ? activeMemories(brand.id, { campaignId, kinds: ["note"] }) : [])];
+}
+
+/** Notes that hold for this campaign only. */
+export function notesLane(brandId: string, campaignId: string): string {
+  const notes = activeMemories(brandId, { campaignId, kinds: ["note"] });
+  return notes.length ? `Notes for this campaign (the marketer said these; follow them): ${notes.map((m) => m.text).join("; ")}` : "";
+}
+
 /** Checks the marketer has said not to raise again for this brand. */
 export function exceptionsFor(brand: Brand): string[] {
-  return store.memories(brand.id).filter((m) => m.active && m.kind === "exception").map((m) => m.text.toLowerCase());
+  return activeMemories(brand.id, { kinds: ["exception"] }).map((m) => m.text.toLowerCase());
 }
 
 /**

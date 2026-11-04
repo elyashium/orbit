@@ -174,6 +174,12 @@ export function AssetsView({ campaign, brand, selectedId, onSelect, run }: Props
               </details>
             )}
             {image && <div className="muted small">Image: {image.title} — {rev.imageReason}</div>}
+            {(rev.applied?.length ?? 0) > 0 && (
+              <div className="applied-chips" title="Saved preferences and campaign notes the writer was given for this revision">
+                <span className="ps-label">WRITTEN WITH</span>
+                {rev.applied!.map((m) => <span key={m.id} className="applied">{m.text}</span>)}
+              </div>
+            )}
           </div>
         )}
       </div>

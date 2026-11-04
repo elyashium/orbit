@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { rememberPreferences } from "./memory.js";
+import { digests, markUsed, memories } from "./memory.js";
+import { reflect } from "./reflect.js";
 import { config } from "./config.js";
-import { assetText, blockedTerms, brandPrefix, channelReminder, evidenceLane, exceptionsFor, exemplarLane, imageQuestionContext, lintDeterministic, memoryLane } from "./context.js";
+import { assetText, blockedTerms, brandPrefix, channelReminder, evidenceLane, exceptionsFor, exemplarLane, imageQuestionContext, lintDeterministic, memoriesFor, memoryLane, notesLane } from "./context.js";
 import { callJson, clip, pool } from "./llm.js";
 import { history } from "./history.js";
 import { deltaSender, emit } from "./live.js";
@@ -11,16 +12,16 @@ import { researchTopic, webLane, webOn, webSearch } from "./web.js";
 import type { Workspace } from "./versions.js";
 import { newId, store } from "./store.js";
 import type {
-  AgentStep, Asset, AssetContent, AssetRevision, Brand, Campaign, CampaignStyle, ImageRec, Issue, Message, Plan, PlannedAsset, Question, ResearchItem,
+  AgentStep, AppliedMemory, Asset, AssetContent, AssetRevision, Brand, Campaign, CampaignStyle, ImageRec, Issue, Message, Plan, PlannedAsset, Question, ResearchItem,
 } from "../shared/types.js";
 
 const now = () => new Date().toISOString();
 const hashOf = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex").slice(0, 12);
 
-function say(c: Campaign, text: string, card?: Message["card"]) {
+export function say(c: Campaign, text: string, card?: Message["card"]) {
   c.messages.push({ id: newId("m"), role: "assistant", text, at: now(), card });
 }
-const brandOf = (c: Campaign) => {
+export const brandOf = (c: Campaign) => {
   const b = store.brand(c.brandId);
   if (!b?.kernel) throw new Error("Brand is not compiled yet");
   return b;
@@ -119,7 +120,7 @@ function settingsLane(c: Campaign): string {
 }
 
 /** What this campaign has cost so far, for "how much has this cost?". */
-function spendLine(c: Campaign): string {
+export function spendLine(c: Campaign): string {
   const s = store.campaignSpend(c.id);
   if (!s.calls) return "nothing yet";
   return `$${s.usd.toFixed(s.usd < 0.1 ? 4 : 2)} across ${s.calls} model calls${s.unknown ? ` (${s.unknown} with unknown price, not included)` : ""}`;
@@ -153,21 +154,29 @@ function todayLine(): string {
   return `## TODAY\n${new Date().toISOString().slice(0, 10)} (a date in the brief without a year means the next one after today)`;
 }
 
-/** Past campaigns for this brand, so the planner can reuse what the marketer already decided. */
+/**
+ * Past campaigns for this brand, so the planner can reuse what the marketer already decided. The
+ * three most like this brief, not the three most recent: a FedRAMP campaign learns more from the
+ * last compliance campaign than from last week's product launch.
+ */
 function historyLane(c: Campaign): string {
-  const past = store.campaigns(c.brandId)
-    .filter((x) => x.id !== c.id && x.plans.length)
-    .slice(-4)
-    .map((x) => {
-      const p = x.plans[x.plans.length - 1];
-      const counts: Record<string, number> = {};
-      for (const a of p.assets) counts[LABEL[a.platform]] = (counts[LABEL[a.platform]] ?? 0) + 1;
-      const mix = Object.entries(counts).map(([k, n]) => `${k}×${n}`).join(", ");
-      const answered = x.answers.length ? ` Marketer answered: ${clip(x.answers.join(" / "), 60)}` : "";
-      const tone = p.style?.tone ? ` Tone: ${p.style.tone}.` : "";
-      return `- "${x.title}" (${x.createdAt.slice(0, 10)}): ${clip(p.objective, 40)} Audiences: ${p.audiences.join("; ")}. Assets: ${mix}.${answered}${tone}`;
-    });
-  return past.length ? `## PAST CAMPAIGNS FOR THIS BRAND (reuse the marketer's earlier choices instead of asking again)\n${past.join("\n")}` : "";
+  const past = digests.relevant(c.brandId, c.brief, 3, c.id).map((d) => {
+    const extra = [
+      d.answers.length ? `Marketer answered: ${clip(d.answers.join(" / "), 50)}` : "",
+      d.corrections.length ? `Brand conflicts corrected: ${clip(d.corrections.join("; "), 40)}` : "",
+      d.edits.length ? `Marketer's edits: ${clip(d.edits.join("; "), 50)}` : "",
+      d.tone ? `Tone: ${d.tone}` : "",
+    ].filter(Boolean).join(". ");
+    return `- "${d.title}" (${d.at.slice(0, 10)}): ${clip(d.objective, 40)} Audiences: ${d.audiences.join("; ")}. Assets: ${d.mix}.${extra ? ` ${extra}.` : ""}`;
+  });
+  return past.length ? `## PAST CAMPAIGNS FOR THIS BRAND, MOST SIMILAR FIRST (reuse the marketer's earlier choices instead of asking again)\n${past.join("\n")}` : "";
+}
+
+/** The saved memories a plan or asset was written with: recorded as used, and shown as chips. */
+function applied(brand: Brand, c: Campaign, platform?: string): AppliedMemory[] {
+  const list = memoriesFor(brand, platform, c.id);
+  markUsed(list, c.id);
+  return list.map((m) => ({ id: m.id, text: m.text }));
 }
 
 /** Mechanical check of a draft plan; returns feedback for the planner, or "" if it's fine. */
@@ -204,6 +213,7 @@ export async function planCampaign(c: Campaign) {
         settingsLane(c),
         todayLine(),
         `## BRIEF\n${clip(c.brief, 2900)}`,
+        notesLane(brand.id, c.id),
         historyLane(c),
         webLane(c),
         answered ? `## ANSWERS TO YOUR QUESTIONS\n${c.answers.join("\n")}` : "",
@@ -228,7 +238,7 @@ export async function planCampaign(c: Campaign) {
   if (plan.success && /\d/.test(plan.success.target) && !(plan.success.target.match(/\d[\d,.]*/g) ?? []).every((n) => c.brief.includes(n))) plan.success.target = "Set a baseline in week one";
   c.plans.push(plan);
   c.state = "planned";
-  c.memoryUsed = store.memories(brand.id).filter((m) => m.active && (!m.kind || m.kind === "preference")).map((m) => m.text);
+  plan.applied = applied(brand, c);
   say(c, `Here's the plan: ${plan.summary}\n\nAdjust anything in chat, then approve it to start writing.`, { type: "plan", revision: plan.revision });
 }
 
@@ -247,11 +257,13 @@ export async function revisePlan(c: Campaign, instruction: string) {
     user: [
       todayLine(),
       webLane(c),
-      `## CURRENT PLAN\n${JSON.stringify({ ...prev, assets: prev.assets.map(({ id, label, ...a }) => a) })}`,
+      notesLane(brand.id, c.id),
+      `## CURRENT PLAN\n${JSON.stringify({ ...prev, applied: undefined, assets: prev.assets.map(({ id, label, ...a }) => a) })}`,
       `## INSTRUCTION\n${instruction}`,
-    ].join("\n\n"),
+    ].filter(Boolean).join("\n\n"),
   });
   const plan = finalizePlan(out.plan, prev.revision + 1, prev.style);
+  plan.applied = applied(brand, c);
   c.plans.push(plan);
   c.state = "planned";
   say(c, `Plan updated to revision ${plan.revision}. ${out.changeSummary ?? ""}`, { type: "plan", revision: plan.revision });
@@ -259,21 +271,7 @@ export async function revisePlan(c: Campaign, instruction: string) {
 
 // ---------------------------------------------------------------- the agent: natural language → tools
 
-/**
- * Every chat message goes to a small "director" call that answers in one short sentence and
- * picks tools to act with, the way a coding agent works: the marketer says what they want in
- * their own words ("make the email warmer and rename this to Q1 push"), the agent does it, and
- * each tool shows up as a step in the chat. The reply streams in token by token.
- */
-interface Directive {
-  reply?: string;
-  /** Does this message say something about the campaign to make? (Only those become the brief.) */
-  brief?: boolean;
-  actions?: { tool: string; args?: Record<string, unknown> }[];
-  memories?: { text: string; scope?: string }[];
-}
-
-const TOOLS = `Tools (use only what the message asks for; several are fine, in order):
+export const TOOLS = `Tools (use only what the message asks for; several are fine, in order):
 - plan {}: start planning. Use it once the conversation says what the campaign is about (what's being promoted, or the goal). Everything the marketer has said so far becomes the brief.
 - web_search {query, recent?: true|false}: look something up on the web: news, an event, another company or competitor, a person, market data or trends; anything the brand's documents can't know. Write a good search query (correct the spelling of names). recent=true for news and anything "recent", "latest" or "this week".
 - read_url {url}: read a web page the marketer pasted
@@ -323,7 +321,7 @@ function findAsset(c: Campaign, target: unknown, selectedAssetId?: string) {
   );
 }
 
-const STEP_LABEL: Record<string, (args: Record<string, unknown>) => string> = {
+export const STEP_LABEL: Record<string, (args: Record<string, unknown>) => string> = {
   plan: () => "Reading the brief against the brand",
   web_search: (x) => `Searching the web: “${clip(String(x.query ?? ""), 14)}”`,
   read_url: (x) => `Reading ${String(x.url ?? "the page").replace(/^https?:\/\/(www\.)?/, "").split("/")[0]}`,
@@ -344,213 +342,8 @@ const STEP_LABEL: Record<string, (args: Record<string, unknown>) => string> = {
 };
 
 /** How to use Orbit, in one place (used when the model's own reply has to be dropped). */
-const HELP =
+export const HELP =
   "Tell me what you're promoting, or attach a brief; I'll plan LinkedIn, X, email, blog and landing page pieces and ask only what matters. Adjust the plan in chat, approve it, then ask for changes to any piece.";
-
-export async function handleMessage(c: Campaign, text: string, selectedAssetId?: string) {
-  const brand = brandOf(c);
-  c.messages.push({ id: newId("m"), role: "user", text, at: now() });
-  store.saveCampaign(c);
-
-  // A change waiting for the marketer's OK: "yes" runs it, "no" drops it, anything else lets it lapse.
-  const pending = c.messages.findLast((m) => m.card?.type === "confirm" && m.card.status === "pending")?.card;
-  if (pending?.type === "confirm") {
-    const t = text.trim();
-    if (/^(y|yes|yep|yeah|sure|ok(ay)?|confirm(ed)?|do it|go ahead|approved?|yes,? do it)[\s.!]*$/i.test(t)) return runConfirmed(c, pending, selectedAssetId);
-    if (/^(n|no|nope|cancel|stop|don'?t|never ?mind|leave it)[\s.!]*$/i.test(t)) {
-      pending.status = "cancelled";
-      say(c, "Cancelled. Nothing changed.");
-      store.saveCampaign(c);
-      return;
-    }
-    pending.status = "lapsed";
-  }
-  const plan = currentPlan(c);
-  const assets = c.assets.length
-    ? c.assets.map((a) => `${a.planned.label} (${a.status.replace("_", " ")}, rev ${a.revisions.at(-1)?.rev ?? 0})`).join("; ")
-    : plan?.assets.map((a) => `${a.label} (planned)`).join("; ") ?? "none yet";
-  const selected = c.assets.find((a) => a.id === selectedAssetId)?.planned.label;
-  const recent = c.messages.slice(-7, -1).map((m) => `${m.role === "user" ? "Marketer" : "You"}: ${clip(m.text, 60)}`).join("\n");
-  const openQuestions = c.state === "clarifying" ? c.messages.findLast((m) => m.card?.type === "questions")?.card : undefined;
-  const savedPrefs = store.memories(brand.id).filter((m) => m.active && (!m.kind || m.kind === "preference")).map((m) => m.text);
-
-  const d = await callJson<Directive>({
-    task: "agent",
-    role: "smart",
-    ctx: { campaignId: c.id, brandId: brand.id },
-    maxTokens: 900,
-    onDelta: deltaSender(c.id, "reply", "reply"),
-    system:
-      "You are Orbit, a campaign agent inside a marketing tool. You act through tools and keep replies minimal: one short sentence (max 20 words) saying what you're doing, or a direct answer. Never restate asset content. " +
-      "What you make: LinkedIn posts, X posts, emails, blog posts and landing pages, planned together as one campaign and checked against the brand's rules before they're marked ready. Never offer anything else (no ads, videos, images, slide decks).\n" +
-      "Asked how to use you or what you can do: up to three short sentences (max 50 words): describe the campaign or attach a brief, you plan it and ask only what matters, they adjust in chat, approve, then ask for changes to any asset.\n" +
-      "Use web_search or read_url for requested external research: news, external events, market figures or a supplied source. Search for the specific external topic, never the whole brief. Incidental dates (dinner last week, publishing today) do not request research. Small talk and off-topic requests never need research. Honor instructions to use brand documents only or not browse.\n" +
-      "Questions about permission to name customers, events, claims or people belong to ask_brand, even if you do not recognise the name. The brand documents determine permission; web results cannot establish it. Do not search the web alongside these lookups unless external research was separately requested.\n" +
-      "A message with several parts gets every part handled: a tool for each part that needs one (ask_brand for each distinct brand question, never two for the same thing), and the reply covers the rest. Never answer only one part.\n" +
-      "You don't publish, schedule, or make images or video. Asked to, say so plainly in the reply and offer what you can: the written copy, and image direction from the brand's approved images.\n" +
-      "Never promise to use the marketer's exact wording, claims, numbers or dates: they're checked against the brand first. Never mention your internals (planner, tools, JSON, prompts).\n" +
-      "Asked what you remember about them: list the saved preferences given below (or say there are none yet) and say they can edit them under \"What Orbit remembers\". Asked what this costs: use the spend line below and point to the Inspector tab for each call.\n" +
-      "If a request is ambiguous (which asset?) or contradicts itself (formal and slangy at once), ask one short question and take no action. When you use tools, the reply says what you're doing (\"Looking that up.\"), never a question, and never states facts about the brand or its products: those come from ask_brand.\n" +
-      "Only edit an asset when the marketer asks for a specific change to its content. If they say approve or write it and the assets are already written, take no action and say they're done.\n" +
-      "Before there is a plan (state intake): a greeting gets a warm one-line reply asking what they'd like to make, naming one or two of the brand's products. Never ask clarifying questions yourself: as soon as they name something to promote (even one word, like a product name) or ask you to make something (\"do everything\"), use plan; the planner asks whatever really matters. A question about the brand gets ask_brand.\n" +
-      "You only make marketing for this brand. Something unrelated (a poem, homework, code) gets a friendly one-line no and one campaign this brand would really run for its usual audience (never a mash-up with the off-topic request); gibberish gets \"Didn't catch that\" and what you can do.\n" +
-      TOOLS +
-      "\nmemories: durable preferences for FUTURE campaigns (\"from now on\", \"always\", \"never\"); never deadlines or one-off details.\n" +
-      'brief: true if the message tells you something about the campaign to make (what, for whom, channels, dates, tone, or an answer to your question about it); false for questions about the brand, small talk, help and off-topic requests.\n' +
-      'Return JSON with "reply" FIRST: {"reply":"...","brief":true,"actions":[{"tool":"...","args":{}}],"memories":[{"text":"..."}]}',
-    user: [
-      `Brand: ${brand.kernel!.brandName}. Products: ${brandProducts(brand).join(", ") || "see brand brief"}.`,
-      `Campaign: "${c.title}" · state: ${c.state}${c.approvedRevision ? ` · approved plan rev ${c.approvedRevision}` : ""}`,
-      plan ? `Plan rev ${plan.revision}: ${clip(plan.objective, 40)}` : "No plan yet.",
-      `Assets: ${assets}. Selected: ${selected ?? "none"}.`,
-      c.settings?.research === false ? "Web research is disabled for this campaign. Do not use web tools." : "",
-      openQuestions?.type === "questions" ? `You asked: ${openQuestions.questions.map((q) => q.question).join(" | ")}` : "",
-      savedPrefs.length ? `Saved preferences (${savedPrefs.length}): ${clip(savedPrefs.join("; "), 160)}` : "Saved preferences: none yet.",
-      `Spent on this campaign so far: ${spendLine(c)}.`,
-      recent ? `Recent conversation:\n${recent}` : "",
-      `Marketer: ${text}`,
-    ].filter(Boolean).join("\n"),
-  });
-
-  // Durable preferences mentioned in passing are saved (reconciled with earlier ones) and shown.
-  const remembered = await rememberPreferences(brand.id, (d.memories ?? []).map((m) => String(m?.text ?? "")), { origin: text, campaignId: c.id });
-
-  // Safety net: while waiting on answers, a message with no tool is treated as the answer.
-  let actions = dedupeActions((d.actions ?? []).filter((x) => x?.tool && STEP_LABEL[x.tool])).slice(0, 6);
-  // An edit presupposes an asset. Do not turn a reference to a missing post into a new brief.
-  const editsMissingAsset = !plan && !c.assets.length &&
-    /\b(?:shorten|edit|rewrite|revise|change|make)\b[\s\S]*\b(?:the|this|that|selected)\s+(?:(?:first|second|third|last|selected|linkedin|x)\s+)*(?:post|email|blog|landing page|asset)\b/i.test(text);
-  if (editsMissingAsset) {
-    c.messages.findLast((m) => m.role === "user")!.aside = true;
-    say(c, "There aren't any written assets in this campaign yet. What would you like to create?");
-    store.saveCampaign(c);
-    return;
-  }
-  // (Unless the model judged it isn't an answer at all: gibberish, small talk.)
-  if (c.state === "clarifying" && !actions.length && d.brief !== false) actions = [{ tool: "answer", args: { answers: text } }];
-  // Safety nets, in code, for when the model only chats back:
-  const words = text.trim().split(/\s+/).length;
-  const asksAboutBrand = /\?\s*$|^(what|which|how|can|may|are|is|do|does)\b/i.test(text.trim()) && /(claim|wording|allowed|rule|limit|approved|banned|say about|tagline|voice|tone|audience|persona|product|image|logo|word count|characters)/i.test(text);
-  const describesCampaign = /(linkedin|\bx\b|twitter|email|blog|landing|post|campaign|launch|newsletter|announce)/i.test(text) && words >= 8;
-  if (!actions.length && asksAboutBrand && words < 40) actions = [{ tool: "ask_brand", args: { question: text } }];
-  // A pasted brief (long, before any plan) is always planned. Looking things up may come first, but
-  // it never replaces the plan: a brief that mentions FedRAMP is not a question about FedRAMP.
-  if (c.state === "intake" && words >= 60 && !actions.some((x) => x.tool === "plan"))
-    actions = [...actions.filter((x) => x.tool === "web_search" || x.tool === "read_url"), { tool: "plan", args: {} }];
-  // Each "what is X?" about the brand or one of its products gets looked up, even inside a longer message.
-  const names = [brand.kernel!.brandName, ...brandProducts(brand)].flatMap((n) => [n, n.split(/\s+/).at(-1)!]).filter((n) => n && n.length > 2).map((n) => n.toLowerCase());
-  const mentionsBrand = (t: string) => names.some((n) => new RegExp(`\\b${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(t));
-  const brandQuestions = text
-    .split(/\?|\band\b(?=\s+(?:what|who|how|which|is|are|does|do|can)\b)/i)
-    .map((x) => x.replace(/^[\s,.;]*(and|also|plus)?\s*/i, "").trim())
-    .filter((q) => /^(what|who|which|is|are|does|tell me about)\b/i.test(q) && mentionsBrand(q) && !/\b(you|orbit)\b/i.test(q));
-  if (!actions.some((x) => x.tool === "plan" || x.tool === "revise_plan"))
-    actions = dedupeActions([...actions, ...brandQuestions.map((q) => ({ tool: "ask_brand", args: { question: `${q}?` } }))]);
-  const statesSomething = !/\?\s*$/.test(text.trim()) && !/^(yo|hi|hey|hello|thanks|thank you|ok|okay|cool|nice)\b[\s!.]*$/i.test(text.trim());
-  const wantsSomething = /^(do|make|create|write|draft|build|plan|start|go|let'?s|i want|i need|we need)\b/i.test(text.trim()) || /\beverything\b/i.test(text);
-  // (Not when the model judged the message isn't about a campaign: "write me a poem about cats".)
-  if (c.state === "intake" && !actions.length && d.brief !== false && statesSomething && (describesCampaign || words >= 40 || mentionsBrand(text) || wantsSomething)) actions = [{ tool: "plan", args: {} }];
-  // A plan is waiting and the marketer clearly signs off ("ship it", "go with your picks").
-  const signsOff = /^(ok(ay)?|yes|yep|sure|great|perfect|looks good|lgtm|ship it|go( ahead| for it)?|do it|approved?|write (it|them)|go with (what you|your)\b.*)[\s.!,]*(write (it|them))?[\s.!]*$/i.test(text.trim());
-  if (c.state === "planned" && !actions.length && signsOff) actions = [{ tool: "approve", args: {} }];
-  // A plan exists and isn't written yet: "do everything" changes that plan rather than starting over.
-  if (c.state === "planned") actions = actions.map((x) => (x.tool === "plan" ? { tool: "revise_plan", args: { instruction: text } } : x));
-  // Questions are open: anything that would restart planning is the answer to them ("do everything").
-  if (c.state === "clarifying") actions = actions.map((x) => (x.tool === "plan" ? { tool: "answer", args: { answers: text } } : x));
-  // Asked to change an asset before anything is written: that's a plan change.
-  actions = actions.map((x) => (x.tool === "edit_asset" && !c.assets.length && currentPlan(c) ? { tool: "revise_plan", args: { instruction: String(x.args?.instruction ?? text) } } : x));
-
-  // The director selects research by intent. Date keywords cannot distinguish an external event
-  // from dinner talk or a publication deadline, so they must not manufacture web actions.
-  const isWeb = (t: string) => t === "web_search" || t === "read_url";
-  if (webOn() && c.settings?.research !== false) {
-    const urls = [...text.matchAll(/https?:\/\/[^\s)>\]"']+/g)].map((m) => m[0].replace(/[.,;]$/, ""));
-    for (const url of urls.slice(0, 2)) if (!actions.some((x) => x.tool === "read_url" && x.args?.url === url)) actions.unshift({ tool: "read_url", args: { url } });
-    actions = [...actions.filter((x) => isWeb(x.tool)), ...actions.filter((x) => !isWeb(x.tool))].slice(0, 6);
-  } else actions = actions.filter((x) => !isWeb(x.tool));
-
-  // Before the first plan, the brief is built from what the marketer says about the campaign.
-  // Questions about the brand and small talk stay out, so "what is Quenchline?" isn't planned as a requirement.
-  if (c.state === "intake") {
-    const message = c.messages.findLast((m) => m.role === "user")!;
-    const onlyLookups = actions.length > 0 && actions.every((x) => x.tool === "ask_brand" || isWeb(x.tool));
-    const small = /\?\s*$/.test(text.trim()) || /^(yo|hi|hey|hello|thanks|thank you|ok|okay|cool|nice)\b[\s!.]*$/i.test(text.trim());
-    const inBrief = actions.some((x) => x.tool === "plan") || (!onlyLookups && !small && (typeof d.brief === "boolean" ? d.brief || mentionsBrand(text) : true));
-    message.aside = !inBrief || undefined;
-    if (inBrief) c.brief = c.brief.trim() ? `${c.brief.trim()}\n\n${text}` : text;
-  }
-
-  // Guardrail: actions that change the brand for every campaign, rewrite everything, or roll the
-  // campaign back wait for an explicit OK. Approved claims that clash with legal are refused outright.
-  const gated: typeof actions = [];
-  const refusals: string[] = [];
-  actions = actions.filter((x) => {
-    if (x.tool === "add_claim" && x.args?.status !== "banned") {
-      const clash = claimConflict(brand, String(x.args?.text ?? ""));
-      if (clash) {
-        refusals.push(`I can't add "${clip(String(x.args?.text ?? ""), 30)}" as approved: the brand's documents mark "${clash.text}" as ${clash.status.replace("_", " ")}${clash.doc ? ` (${clash.doc})` : ""}. If legal has cleared it, update that document or the claim in the brand kit.`);
-        return false;
-      }
-    }
-    if (x.tool === "restore_version" && !history(c.id).list().some((v) => v.v === Number(x.args?.version))) {
-      refusals.push(`There's no version ${x.args?.version} of this campaign. Open History to see the versions there are.`);
-      return false;
-    }
-    if (GATED.has(x.tool)) {
-      gated.push(x);
-      return false;
-    }
-    return true;
-  });
-  if (refusals.length && !actions.length && !gated.length) {
-    say(c, refusals.join("\n\n"));
-    store.saveCampaign(c);
-    return;
-  }
-
-  const steps: AgentStep[] = actions.map((x) => ({ id: newId("st"), tool: x.tool, label: STEP_LABEL[x.tool](x.args ?? {}), status: "running" }));
-  let reply = (d.reply ?? "").trim() || (actions.length ? "On it." : "Noted.");
-  if (actions.length && /\?\s*$/.test(reply)) reply = "On it.";
-  // While a lookup runs, the quick reply can't state facts about the brand: those come from the
-  // documents, with sources, a moment later (the model once said Quenchline was "a water purification system").
-  if (actions.some((x) => x.tool === "ask_brand") && mentionsBrand(reply))
-    reply = /how (do|can|should) (i|we) use (you|this|orbit)|what can you do|how does (this|orbit) work/i.test(text)
-      ? `${HELP} Looking up the rest now.`
-      : actions.length === 1 ? "Looking that up." : "On it, looking that up too.";
-  // Same for the web: no guessing what something is before the search comes back.
-  if (actions.some((x) => isWeb(x.tool)))
-    reply = actions.some((x) => ["plan", "revise_plan", "answer"].includes(x.tool))
-      ? "Looking that up on the web first, then I'll plan around it."
-      : actions.some((x) => x.tool === "read_url") ? "Reading that page." : "Searching the web for that.";
-  // Nothing runs now but a confirmation: the reply must not claim it's done.
-  if (gated.length && !actions.length) reply = "";
-  if (reply) c.messages.push({ id: newId("m"), role: "assistant", text: reply, at: now(), card: steps.length ? { type: "steps", steps } : undefined });
-  if (remembered.added.length || remembered.replaced.length) {
-    const parts = [
-      remembered.added.length ? `Saved for future campaigns: ${remembered.added.join("; ")}` : "",
-      ...remembered.replaced.map((r) => `Updated a saved preference: "${r.from}" → "${r.to}"`),
-    ];
-    say(c, parts.filter(Boolean).join("\n"), { type: "memory", saved: remembered.added, replaced: remembered.replaced });
-  }
-  for (const r of refusals) say(c, r);
-  if (gated.length) say(c, confirmText(c, gated), { type: "confirm", actions: gated.map((x) => ({ tool: x.tool, args: x.args ?? {}, label: STEP_LABEL[x.tool](x.args ?? {}) })), status: "pending" });
-  store.saveCampaign(c);
-
-  for (let i = 0; i < actions.length; i++) {
-    const step = steps[i];
-    const args = actions[i].args ?? {};
-    emit(c.id, { type: "step", id: step.id, label: step.label, status: "running" });
-    try {
-      step.detail = await runTool(c, actions[i].tool, args, text, selectedAssetId);
-      step.status = "done";
-    } catch (e) {
-      step.status = "failed";
-      step.detail = (e as Error).message;
-    }
-    emit(c.id, { type: "step", id: step.id, label: step.label, status: step.status, detail: step.detail });
-    store.saveCampaign(c);
-  }
-}
 
 /**
  * The marketer signs off an asset for publishing. Not while brand-check problems are open: those
@@ -571,10 +364,10 @@ export function signOff(c: Campaign, assetId: string, on: boolean) {
 }
 
 /** Tools that need the marketer's explicit OK (least privilege: OWASP LLM06, excessive agency). */
-const GATED = new Set(["add_rule", "add_claim", "restore_version", "restyle_all"]);
+export const GATED = new Set(["add_rule", "add_claim", "restore_version", "restyle_all"]);
 
 /** What a gated change will do, in plain words, so the OK is informed. */
-function confirmText(c: Campaign, actions: { tool: string; args?: Record<string, unknown> }[]): string {
+export function confirmText(c: Campaign, actions: { tool: string; args?: Record<string, unknown> }[]): string {
   const brand = brandOf(c);
   const lines = actions.map(({ tool, args = {} }) => {
     switch (tool) {
@@ -596,7 +389,7 @@ function confirmText(c: Campaign, actions: { tool: string; args?: Record<string,
 }
 
 /** Run a confirmed change and report what happened. */
-async function runConfirmed(c: Campaign, card: Extract<NonNullable<Message["card"]>, { type: "confirm" }>, selectedAssetId?: string) {
+export async function runConfirmed(c: Campaign, card: Extract<NonNullable<Message["card"]>, { type: "confirm" }>, selectedAssetId?: string) {
   try {
     const details: string[] = [];
     for (const a of card.actions) details.push((await runTool(c, a.tool, a.args, "", selectedAssetId)) ?? a.label);
@@ -612,7 +405,7 @@ async function runConfirmed(c: Campaign, card: Extract<NonNullable<Message["card
 }
 
 /** The brand's product names, from the brief Orbit wrote when it read the brand. */
-function brandProducts(brand: Brand): string[] {
+export function brandProducts(brand: Brand): string[] {
   const k = brand.kernel!;
   const section = k.brief.split(/\n(?=\*\*|#)/).find((s) => /products?/i.test(s.slice(0, 40))) ?? k.brief;
   return [...new Set([...section.matchAll(/\*\*([^*]{2,40})\*\*/g)].map((m) => m[1].trim()).filter((p) => !/^products?$/i.test(p)))].slice(0, 6);
@@ -683,7 +476,7 @@ function retitle(c: Campaign) {
   if (obj) c.title = obj.length > 60 ? obj.slice(0, 60).replace(/\s+\S*$/, "") + "…" : obj;
 }
 
-async function runTool(c: Campaign, tool: string, args: Record<string, unknown>, original: string, selectedAssetId?: string): Promise<string | undefined> {
+export async function runTool(c: Campaign, tool: string, args: Record<string, unknown>, original: string, selectedAssetId?: string): Promise<string | undefined> {
   const plan = currentPlan(c);
   const brand = brandOf(c);
   const need = async (asset: Asset | undefined) => {
@@ -814,8 +607,9 @@ export async function approve(c: Campaign, revision: number) {
  * After a server restart: a campaign that was mid-reply says so (rather than leaving the marketer's
  * message unanswered forever), and assets that were being written are written now.
  */
-export function recoverInterrupted() {
+export function recoverInterrupted(resumed = new Set<string>()) {
   for (const c of store.campaigns()) {
+    if (resumed.has(c.id)) continue; // its turn is being resumed from the checkpoint
     const last = c.messages.at(-1);
     const running = c.messages.flatMap((m) => (m.card?.type === "steps" ? m.card.steps.filter((s) => s.status === "running") : []));
     for (const s of running) {
@@ -859,6 +653,8 @@ async function generateAll(campaignId: string, only?: string[]) {
   const ready = c.assets.filter((a) => a.status === "ready").length;
   say(c, `Done: ${ready} of ${c.assets.length} assets ready${ready < c.assets.length ? "; the rest need attention (see their checks)" : ""}. Select one on the right to preview, or ask for changes here.`);
   store.saveCampaign(c);
+  // Learn from this campaign in the background; it never holds up the chat.
+  void reflect(c).catch((e) => console.warn("Reflection failed:", (e as Error).message));
 }
 
 const SHAPES: Record<PlannedAsset["kind"], string> = {
@@ -873,7 +669,7 @@ const WRITER_SYSTEM = `You are the brand's senior copywriter. Write ONE asset th
 - Follow every brand rule and channel rule given. Use approved claims verbatim with their qualifiers; never make a forbidden claim; never invent numbers, customers, quotes, prices, dates or URLs.
 - Passages marked OVERRIDDEN must not be reused.
 - Every figure (%, time saved, counts, prices) must come from the approved claims or verified external facts. A figure that appears only in the brief is not proof; leave it out.
-- Only use URLs that appear in the context; otherwise null. No hashtags or emoji unless the rules allow them.
+- Only use URLs that appear in the context; otherwise null. Never leave a placeholder like "[Launch post URL]" or "{{date}}": if a link or detail isn't in the context, write the sentence without it. No hashtags or emoji unless the rules allow them.
 Craft (this has to work on a busy, skeptical reader, and must not read as machine-written):
 - Write to one reader from the audience, about one idea. Lead with something concrete: a situation they recognise, an approved figure, or a plain statement. Not a question, not "In today's…", not a definition.
 - Specific beats general: name the product, the action, the time, the consequence. Cut any sentence that would fit any company.
@@ -908,8 +704,9 @@ function campaignLane(c: Campaign) {
         : "",
       p.corrections.length ? `Brief corrections (do not use the original requests): ${p.corrections.map((x) => `${x.request} → ${x.instead}`).join("; ")}` : "",
       p.decisions.length ? `Decisions: ${p.decisions.map((d) => d.decision).join("; ")}` : "",
+      notesLane(c.brandId, c.id),
     ].filter(Boolean).join("\n"),
-    520,
+    720,
   );
 }
 
@@ -937,7 +734,7 @@ async function writeAsset(c: Campaign, brand: Brand, asset: Asset) {
     temperature: creativityOf(c),
     ctx: { campaignId: c.id, brandId: brand.id, assetId: asset.id },
     maxTokens: OUTPUT_TOKENS[a.kind],
-    prefix: [brandPrefix(brand), memoryLane(brand), campaignLane(c)],
+    prefix: [brandPrefix(brand), memoryLane(brand, asset.planned.platform), campaignLane(c)],
     system: `${WRITER_SYSTEM}\nJSON shape: ${SHAPES[a.kind]}`,
     user: [
       assetSpec(a),
@@ -961,9 +758,11 @@ async function writeAsset(c: Campaign, brand: Brand, asset: Asset) {
     issues = await lint(c, brand, asset, content);
     cause = "repair";
   }
-  pushRevision(asset, content, issues, cause, undefined, image, brand);
+  pushRevision(asset, content, issues, cause, undefined, image, brand, c);
 }
 
+/** Unfilled placeholders: "[Launch post URL]" (not a markdown link) or "{{date}}". */
+const PLACEHOLDER = /\[[^\]\n]{1,40}\](?!\()|\{\{[^}\n]{1,40}\}\}/g;
 /** Problems that still block: errors the marketer hasn't dismissed. Warnings never block. */
 export const blocking = (issues: Issue[]) => issues.filter((i) => i.severity === "error" && !i.dismissed);
 const statusFor = (issues: Issue[]): Asset["status"] => (blocking(issues).length ? "needs_attention" : "ready");
@@ -972,8 +771,10 @@ const statusFor = (issues: Issue[]): Asset["status"] => (blocking(issues).length
  * Store a new revision and set the asset's status from its issues. A dismissal carries over to
  * later revisions while the same problem is still reported, so the marketer isn't asked twice.
  */
-function pushRevision(asset: Asset, content: AssetContent, issues: Issue[], cause: AssetRevision["cause"], instruction?: string, image?: ImageRec & { reason?: string }, brand?: Brand) {
+function pushRevision(asset: Asset, content: AssetContent, issues: Issue[], cause: AssetRevision["cause"], instruction?: string, image?: ImageRec & { reason?: string }, brand?: Brand, c?: Campaign) {
   const prev = asset.revisions[asset.revisions.length - 1];
+  // Undo and restore bring back old text, so they keep the memories that text was written with.
+  const memoriesUsed = brand && c && cause !== "undo" && cause !== "restore" ? applied(brand, c, asset.planned.platform) : prev?.applied;
   for (const i of issues) {
     const was = prev?.issues.find((p) => p.dismissed && p.message === i.message);
     if (was && !i.dismissed) i.dismissed = was.dismissed;
@@ -988,6 +789,7 @@ function pushRevision(asset: Asset, content: AssetContent, issues: Issue[], caus
     issues,
     cause,
     instruction,
+    applied: memoriesUsed,
     hash: hashOf(content),
     at: now(),
   });
@@ -1003,7 +805,7 @@ async function rewrite(c: Campaign, brand: Brand, asset: Asset, content: AssetCo
     ctx: { campaignId: c.id, brandId: brand.id, assetId: asset.id },
     maxTokens: OUTPUT_TOKENS[a.kind],
     system: `${WRITER_SYSTEM}\nYou are revising an existing asset. Apply the instruction; keep everything the instruction does not ask to change exactly as it is. JSON shape: ${SHAPES[a.kind]}`,
-    prefix: [brandPrefix(brand), memoryLane(brand), campaignLane(c)],
+    prefix: [brandPrefix(brand), memoryLane(brand, asset.planned.platform), campaignLane(c)],
     user: [assetSpec(a), channelReminder(brand, a.platform), `## CURRENT ASSET\n${JSON.stringify(content)}`, `## INSTRUCTION\n${instruction}`].filter(Boolean).join("\n\n"),
   });
 }
@@ -1047,15 +849,18 @@ async function repair(c: Campaign, brand: Brand, asset: Asset, content: AssetCon
       temperature: 0.2,
       ctx: { campaignId: c.id, brandId: brand.id, assetId: asset.id },
       maxTokens: 900,
-      prefix: [brandPrefix(brand), memoryLane(brand), campaignLane(c)],
+      prefix: [brandPrefix(brand), memoryLane(brand, asset.planned.platform), campaignLane(c)],
       system:
         "You fix brand-rule problems in a finished asset with the smallest possible edits. For each problem return an edit: " +
         "find = an exact substring copied from the asset (long enough to be unique), replace = the corrected text in the same voice. " +
+        "Never add a placeholder (\"[Launch post URL]\", \"{{date}}\") or a URL that isn't in the context: if a fix needs a link you don't have, make the next step plain text instead. " +
         'Change nothing else. Return JSON {"edits":[{"find","replace"}]}.',
       user: `## ASSET (JSON)\n${JSON.stringify(content)}\n\n## PROBLEMS TO FIX\n${list}`,
     }).catch(() => null);
     const patched = out?.edits?.length ? applyEdits(content, out.edits) : null;
-    if (patched) return patched;
+    // A patch that swaps one problem for an unfilled placeholder isn't a fix; rewrite instead.
+    const placeholders = (x: AssetContent) => (JSON.stringify(x).match(PLACEHOLDER) ?? []).length;
+    if (patched && placeholders(patched) <= placeholders(content)) return patched;
   }
   return rewrite(c, brand, asset, content, `Fix these problems and change nothing else:\n${list}`, "repair");
 }
@@ -1071,6 +876,9 @@ async function lint(c: Campaign, brand: Brand, asset: Asset, content: AssetConte
   const issues = lintDeterministic(brand, a, content, sources);
   if (judgeIfClean && blocking(issues).length) return issues;
   const text = assetText(content);
+  // The checker sees the brand documents behind what the asset says, like the writer did. Without
+  // them it flagged documented product behaviour ("the gateway fails closed") as unapproved.
+  const evidence = await evidenceLane(brand, clip(text, 700), 4, 700, a.platform).catch(() => "");
   const judged = await callJson<{ issues: { severity: "error" | "warning"; rule: string; message: string; quote: string }[] }>({
     task: `check.${a.platform}`,
     role: "fast",
@@ -1079,12 +887,15 @@ async function lint(c: Campaign, brand: Brand, asset: Asset, content: AssetConte
     system:
       "You are a strict brand reviewer and a senior editor. Check the asset against the brand rules and forbidden claims. Report only real violations, each with an exact quote from the asset. " +
       "error = breaks a brand rule or makes a forbidden/unsupported claim. warning = allowed but weak: generic or machine-sounding lines, a buried hook, a vague CTA. At most 6 issues. " +
+      "A claim is a figure, a certification or compliance status, a customer name or result, a comparison, or a guarantee. Describing what the product does, in line with the brand's documents, is not a claim. " +
+      "Don't count words or characters: lengths are checked separately. Report only problems; never list something that is fine. " +
       "Campaign overrides and accepted exceptions listed with the asset are allowed; do not report them. " +
       'Return JSON {"issues":[{"severity","rule","message","quote"}]}.',
     prefix: [brandPrefix(brand)],
     user: [
       currentPlan(c).overrides?.length ? `## CONFIRMED OVERRIDES FOR THIS CAMPAIGN\n${currentPlan(c).overrides.map((o) => `- ${o.rule} → ${o.override}`).join("\n")}` : "",
       exceptionsFor(brand).length ? `## THE MARKETER HAS ACCEPTED THESE; DO NOT RAISE THEM\n${exceptionsFor(brand).map((e) => `- ${e}`).join("\n")}` : "",
+      evidence ? `## WHAT THE BRAND'S DOCUMENTS SAY (product behaviour described here is supported; passages marked OVERRIDDEN are not)\n${evidence}` : "",
       `## ASSET TO CHECK: ${a.label} (${a.platform}) for ${a.audience}\n${clip(text, 2200)}`,
     ].filter(Boolean).join("\n\n"),
   }).catch(() => null);
@@ -1101,6 +912,10 @@ async function lint(c: Campaign, brand: Brand, asset: Asset, content: AssetConte
     if (sources.strictness === "relaxed" && i.severity !== "error") continue; // relaxed: only real problems
     if (!i.quote || !text.toLowerCase().includes(i.quote.toLowerCase().slice(0, 40))) continue; // must point at real text
     if (approved.has(norm(i.quote))) continue;
+    // Not findings: "no violation…", "this is fine". And lengths are counted in code, exactly; the
+    // model miscounts (it once called a 34-character subject 49 characters).
+    if (/^(no (violation|issue|problem)|this is fine|complies|compliant\b|within the limit)/i.test(i.message.trim())) continue;
+    if (/\b\d+\s*(characters?|chars?|words?)\b/i.test(i.message) && /(limit|exceed|too long|over)/i.test(i.message)) continue;
     issues.push({ severity: i.severity === "error" ? "error" : "warning", rule: i.rule, message: `${i.message} — “${i.quote.slice(0, 80)}”` });
   }
   return issues;
@@ -1189,7 +1004,7 @@ export async function editAsset(c: Campaign, asset: Asset, instruction: string) 
     if (same(content)) return noChange();
     issues = await lint(c, brand, asset, content);
   }
-  pushRevision(asset, content, issues, "edit", instruction, undefined, brand);
+  pushRevision(asset, content, issues, "edit", instruction, undefined, brand, c);
   store.saveCampaign(c);
 
   // Isolation proof: recompute sibling hashes from what was persisted.
@@ -1241,8 +1056,12 @@ export function dismissIssue(c: Campaign, assetId: string, index: number, always
   const issue = rev.issues[index];
   if (!issue) throw new Error("Unknown issue");
   issue.dismissed = { at: now(), always, note };
-  if (always && !store.memories(c.brandId).some((m) => m.kind === "exception" && m.text === issueKey(issue))) {
-    store.addMemory({ id: newId("mem"), brandId: c.brandId, kind: "exception", text: issueKey(issue), scope: asset.planned.platform, origin: `Accepted on ${asset.planned.label}${note ? `: ${note}` : ""}`, campaignId: c.id, active: true, createdAt: now() });
+  if (always && !memories.list(c.brandId).some((m) => m.kind === "exception" && m.status === "active" && m.text === issueKey(issue))) {
+    memories.save(
+      { id: newId("mem"), level: "brand", brandId: c.brandId, kind: "exception", text: issueKey(issue), scope: asset.planned.platform, origin: `Accepted on ${asset.planned.label}${note ? `: ${note}` : ""}`, campaignId: c.id, status: "active", createdAt: now() },
+      "created",
+      "Accepted a flagged issue for good",
+    );
   }
   asset.status = statusFor(rev.issues);
 }
@@ -1261,7 +1080,7 @@ export async function fixAsset(c: Campaign, assetId: string, includeNotes: boole
   if (!toFix.length) return say(c, `${asset.planned.label} has nothing left to fix.`);
   const content = await repair(c, brand, asset, rev.content, toFix);
   const issues = await lint(c, brand, asset, content);
-  pushRevision(asset, content, issues, "repair", `Fix ${toFix.length} issue${toFix.length > 1 ? "s" : ""}`, undefined, brand);
+  pushRevision(asset, content, issues, "repair", `Fix ${toFix.length} issue${toFix.length > 1 ? "s" : ""}`, undefined, brand, c);
   const left = blocking(issues).length;
   say(c, `Fixed ${asset.planned.label}: ${toFix.length} issue${toFix.length > 1 ? "s" : ""} addressed${left ? `, ${left} still need a look` : ", brand check passes"}.`);
 }
@@ -1299,7 +1118,7 @@ export async function alternatives(c: Campaign, assetId: string): Promise<{ fiel
     temperature: Math.max(0.9, creativityOf(c)), // options are only useful if they differ
     ctx: { campaignId: c.id, brandId: brand.id, assetId },
     maxTokens: 700,
-    prefix: [brandPrefix(brand), memoryLane(brand), campaignLane(c)],
+    prefix: [brandPrefix(brand), memoryLane(brand, asset.planned.platform), campaignLane(c)],
     system:
       `Write 3 alternative ${field === "hook" ? "opening lines (the hook a reader sees before 'see more')" : field === "subject" ? "email subject lines" : "headlines"} for this asset. ` +
       "Each takes a different angle (e.g. the reader's situation, a proof point, a plain statement of the outcome) and follows every brand and channel rule, including character limits. No clickbait, no questions unless the brand allows them. " +
@@ -1321,7 +1140,7 @@ export async function applyAlternative(c: Campaign, assetId: string, text: strin
   else if (a.kind === "blog") content.title = text;
   else content.headline = text;
   const issues = await lint(c, brand, asset, content);
-  pushRevision(asset, content, issues, "edit", `Use alternative ${field}: “${text}”`, undefined, brand);
+  pushRevision(asset, content, issues, "edit", `Use alternative ${field}: “${text}”`, undefined, brand, c);
   say(c, `Swapped the ${field} on ${a.label}. Nothing else changed.`);
 }
 

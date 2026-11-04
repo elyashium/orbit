@@ -413,3 +413,7 @@
 .guidance-sources summary { cursor: pointer; }
 .guidance-sources ul { padding-left: 18px; }
 @media (max-width: 600px) { .guidance-card { padding: 12px; } .markdown-table th, .markdown-table td { padding: 8px; min-width: 115px; } }
+
+/* Memories a plan or revision was written with */
+.applied-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 8px; }
+.applied { font-size: 12px; border: 1px dashed #b9c7e8; background: #f3f7ff; border-radius: 999px; padding: 3px 10px; }

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import type { AgentStep, Campaign, Message, Question } from "../../shared/types";
+import type { AgentStep, Campaign, Memory, Message, Question } from "../../shared/types";
+import { api } from "../api";
 import { Composer } from "./Composer";
 import { Markdown } from "./Markdown";
 import { GuidanceCard } from "./GuidanceCard";
@@ -106,6 +107,31 @@ function Steps({ steps }: { steps: AgentStep[] }) {
   );
 }
 
+/** Memories Orbit suggests from your earlier edits: keep each one, or turn it down for good. */
+function Suggestions({ brandId, items }: { brandId: string; items: { id: string; text: string; evidence?: string; scope: string }[] }) {
+  const [status, setStatus] = useState<Record<string, Memory["status"]>>({});
+  useEffect(() => void api.memories(brandId).then((all) => setStatus(Object.fromEntries(all.map((m) => [m.id, m.status])))), [brandId]);
+  const settle = (id: string, accept: boolean) => void api.settleSuggestion(id, accept).then((m) => setStatus((s) => ({ ...s, [id]: m.status })));
+  return (
+    <div className="suggest-card">
+      {items.map((x) => (
+        <div key={x.id} className="suggest-item">
+          <div className="suggest-text">{x.text}{x.scope !== "all" ? <span className="muted small"> · {x.scope}</span> : null}</div>
+          {x.evidence && <div className="muted small">{x.evidence}</div>}
+          {status[x.id] === "suggested" ? (
+            <div className="confirm-actions">
+              <button className="btn primary" onClick={() => settle(x.id, true)}>Keep</button>
+              <button className="btn ghost" onClick={() => settle(x.id, false)}>No thanks</button>
+            </div>
+          ) : status[x.id] ? (
+            <div className="confirm-status">{status[x.id] === "active" ? "✓ Kept" : status[x.id] === "archived" ? "Turned down" : "Changed in memory"}</div>
+          ) : null}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function Bubble({ m, campaign, fresh, onSend, onOpen }: { m: Message; campaign: Campaign; fresh: boolean; onSend: Props["onSend"]; onOpen: Props["onOpen"] }) {
   const [open, setOpen] = useState(false);
   const card = m.card;
@@ -137,10 +163,12 @@ function Bubble({ m, campaign, fresh, onSend, onOpen }: { m: Message; campaign: 
         )}
         {card?.type === "memory" && (
           <div className="chip-link memory">
-            {card.saved.length > 0 && <>Remembered: {card.saved.join("; ")}</>}
+            {card.saved.length > 0 && <div>Remembered: {card.saved.join("; ")}</div>}
+            {card.notes?.length ? <div>Noted for this campaign: {card.notes.join("; ")}</div> : null}
             {card.replaced?.map((r) => <div key={r.to}>Updated: <s>{r.from}</s> → {r.to}</div>)}
           </div>
         )}
+        {card?.type === "suggestions" && <Suggestions brandId={campaign.brandId} items={card.items} />}
         {card?.type === "sources" && (
           <div className="web-sources">
             {card.items.map((x) => (
@@ -218,7 +246,9 @@ export function ChatPane({ campaign, deltas, selectedLabel, memoryCount, brandId
     <div className="chat-pane">
       <div className="chat-scroll" ref={scroller}>
         <div className="chat-col">
-          {campaign.memoryUsed.length > 0 && <div className="memory-note">Using your saved preferences: {campaign.memoryUsed.join(" · ")}</div>}
+          {(campaign.plans.at(-1)?.applied?.length ?? 0) > 0 && (
+            <div className="memory-note">Using what you've told me: {campaign.plans.at(-1)!.applied!.map((m) => m.text).join(" · ")}</div>
+          )}
           {campaign.messages.map((m) => {
             const fresh = !seen.current!.has(m.id);
             if (fresh) queueMicrotask(() => seen.current!.add(m.id));

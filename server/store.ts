@@ -2,14 +2,15 @@ import { randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { config } from "./config.js";
-import type { Brand, Campaign, Chunk, Memory, Trace } from "../shared/types.js";
+import type { Brand, Campaign, Chunk, Trace } from "../shared/types.js";
 import { recordCampaign } from "./versions.js";
 import { emit } from "./live.js";
 
 /**
- * Persistence: single user, on this machine. Brands, campaigns and memories live in memory and
- * are written through to JSON files in .data/ (atomic rename, so a crash never leaves half a file).
- * Compile cache, passages, traces, version history and uploads sit alongside them.
+ * Persistence: single user, on this machine. Brands and campaigns live in memory and are written
+ * through to JSON files in .data/ (atomic rename, so a crash never leaves half a file). Compile
+ * cache, passages, traces, version history and uploads sit alongside them. Long-term memory and the
+ * agent's turn checkpoints live in SQLite (.data/orbit.sqlite, see graph/).
  */
 const dir = config.dataDir;
 mkdirSync(dir, { recursive: true });
@@ -28,16 +29,14 @@ function save(name: string, value: unknown) {
 const db = {
   brands: [] as Brand[],
   campaigns: [] as Campaign[],
-  memories: [] as Memory[],
 };
 
 /** Load the local JSON files. Call once at startup. */
 export function initStore() {
   db.brands = load<Brand[]>("brands.json", []);
   db.campaigns = load<Campaign[]>("campaigns.json", []);
-  db.memories = load<Memory[]>("memories.json", []);
   // Older builds marked a deleted brand with ownerId "deleted:…" and stamped an owner on everything.
-  for (const x of [...db.brands, ...db.campaigns, ...db.memories] as { ownerId?: string; deleted?: boolean }[]) {
+  for (const x of [...db.brands, ...db.campaigns] as { ownerId?: string; deleted?: boolean }[]) {
     if (x.ownerId?.startsWith("deleted:")) x.deleted = true;
     delete x.ownerId;
   }
@@ -78,20 +77,6 @@ export const store = {
   deleteCampaign(id: string) {
     db.campaigns = db.campaigns.filter((c) => c.id !== id);
     save("campaigns.json", db.campaigns);
-  },
-
-  memories: (brandId: string) => db.memories.filter((m) => m.brandId === brandId),
-  memory: (id: string) => db.memories.find((m) => m.id === id),
-  saveMemory(_m: Memory) {
-    save("memories.json", db.memories);
-  },
-  addMemory(m: Memory) {
-    db.memories.push(m);
-    save("memories.json", db.memories);
-  },
-  deleteMemory(id: string) {
-    db.memories = db.memories.filter((m) => m.id !== id);
-    save("memories.json", db.memories);
   },
 
   chunks: (brandId: string) => load<Chunk[]>(`chunks-${brandId}.json`, []),

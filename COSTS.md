@@ -69,7 +69,16 @@ cost = ((input - cached - written) × input_rate
 
 Every prompt starts with the same compiled brand prefix, and the task-specific material goes after it. That gives the provider a long, identical prefix to cache. Orbit also sends OpenAI's `prompt_cache_key` and staggers the first round of asset writing slightly, so the later calls can reuse the cache the first one warmed. None of this guarantees a hit, so the table above reports what the provider actually returned.
 
-Saving a preference to memory adds one small call on the fast model, and only when there are earlier preferences to compare it with.
+## What memory costs
+
+Memory adds two kinds of small calls on the fast model. Both are rounding errors next to a campaign:
+
+| Call | When | Avg input / output tokens | Avg cost |
+|---|---|---:|---:|
+| `memory.reconcile` | Saving a preference or campaign note, when there are earlier ones to compare it with | 148 / 24 | $0.00003 |
+| `memory.reflect` | Once after a campaign finishes writing, and only if it has at least two signals (edits, dismissed checks, messages) | 273 / 31 | $0.00004 |
+
+Averages are from 7 and 6 calls in the 4 November 2026 test runs. Campaign notes and saved preferences travel inside prompts that are already being sent, so they cost a few extra input tokens, not extra calls. Brand memory sits right after the brand summary, in a stable order, so it stays inside the cached prefix.
 
 ## Run it yourself
 

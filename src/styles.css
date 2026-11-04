@@ -220,3 +220,16 @@ blockquote { margin: 8px 0; padding: 6px 10px; border-left: 3px solid var(--line
 .version-text { white-space: pre-wrap; font-size: 13px; color: var(--muted); margin-top: 6px; }
 .creativity { display: flex; align-items: center; gap: 10px; } .creativity input { flex: 1; max-width: 260px; }
 .topbar select { max-width: 340px; } .topbar .btn { white-space: nowrap; }
+
+/* Memory: suggestions, review flags, history, channel scope */
+.memory.suggest { border-style: dashed; background: #fbfaf4; }
+.mem-review { font-size: 12px; border-radius: 6px; padding: 4px 8px; margin: 4px 0; background: #fff4e5; border: 1px solid #f3d3a4; }
+.mem-review.r-conflict { background: #fdecea; border-color: #f2b8b5; }
+.mem-history { font-size: 12px; margin: 6px 0 0; padding-left: 18px; }
+.mem-history li { margin: 2px 0; }
+.mem-scope { font-size: 12px; padding: 2px 4px; border: 1px solid var(--line); border-radius: 6px; background: var(--paper, #fff); }
+details.memory-section > summary { cursor: pointer; list-style: none; }
+details.memory-section > summary h4 { display: inline; }
+.suggest-card { display: grid; gap: 8px; margin-top: 6px; }
+.suggest-item { border: 1px dashed var(--line); border-radius: 10px; padding: 8px 10px; }
+.suggest-text { font-weight: 600; }

@@ -1,4 +1,4 @@
-import type { Brand, Campaign, CampaignSettings, CampaignStyle, Memory, PendingChanges, Trace } from "../shared/types";
+import type { Brand, Campaign, CampaignSettings, CampaignStyle, Memory, MemoryEvent, PendingChanges, Trace } from "../shared/types";
 
 export interface BrandKitInfo {
   health: { level: "good" | "gap" | "tip"; title: string; detail: string }[];
@@ -59,8 +59,10 @@ export const api = {
   editBrand: (brandId: string, op: Record<string, unknown>) => req<{ brand: Brand; recompiling: boolean }>("POST", `/api/brands/${brandId}/edit`, op),
   compileBrand: (brandId: string) => req<Brand>("POST", `/api/brands/${brandId}/compile`),
 
-  memories: (brandId: string) => req<Memory[]>("GET", `/api/brands/${brandId}/memories`),
-  updateMemory: (id: string, patch: Partial<Memory>) => req<Memory>("PATCH", `/api/memories/${id}`, patch),
+  memories: (brandId: string, campaignId?: string) => req<Memory[]>("GET", `/api/brands/${brandId}/memories${campaignId ? `?campaignId=${campaignId}` : ""}`),
+  updateMemory: (id: string, patch: Partial<Pick<Memory, "text" | "scope" | "status">> & { keep?: boolean }) => req<Memory>("PATCH", `/api/memories/${id}`, patch),
+  settleSuggestion: (id: string, accept: boolean) => req<Memory>("POST", `/api/memories/${id}/${accept ? "accept" : "dismiss"}`),
+  memoryHistory: (id: string) => req<MemoryEvent[]>("GET", `/api/memories/${id}/history`),
   deleteMemory: (id: string) => req("DELETE", `/api/memories/${id}`),
 
   campaigns: (brandId: string) => req<{ id: string; title: string; state: string; createdAt: string }[]>("GET", `/api/campaigns?brandId=${brandId}`),
@@ -78,7 +80,8 @@ export const api = {
 
   changes: (brandId: string) => req<PendingChanges>("GET", `/api/brands/${brandId}/changes`),
   updateBrand: (brandId: string) => req<Brand>("POST", `/api/brands/${brandId}/update`),
-  addMemory: (brandId: string, text: string, kind: Memory["kind"]) => req<Memory>("POST", `/api/brands/${brandId}/memories`, { text, kind }),
+  addMemory: (brandId: string, text: string, kind: Memory["kind"], opts: { level?: "you" | "brand"; scope?: string; campaignId?: string } = {}) =>
+    req<Memory>("POST", `/api/brands/${brandId}/memories`, { text, kind, ...opts }),
 
   sendWith: (id: string, text: string, opts: { selectedAssetId?: string; remember?: string[] }) => req<Campaign>("POST", `/api/campaigns/${id}/messages`, { text, ...opts }),
   estimate: (id: string) => req<{ usd: number | null; minutes: number; basis: string }>("GET", `/api/campaigns/${id}/estimate`),
