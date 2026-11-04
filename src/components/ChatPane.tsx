@@ -276,8 +276,8 @@ export function ChatPane({ campaign, deltas, selectedLabel, memoryCount, brandId
             value={text}
             onChange={setText}
             onSubmit={() => void submit()}
-            placeholder={campaign.state === "intake" ? "Tell me what you're making, or ask about the brand…" : campaign.state === "clarifying" ? "Answer, or tell me more about the campaign…" : selectedLabel ? `What should change in ${selectedLabel}?` : "Ask for anything: change the plan, edit an asset, rename, set the voice…"}
-            busy={sending || !!campaign.busy}
+            placeholder={campaign.state === "generating" ? "Writing the assets… you can ask for changes when they're done." : campaign.state === "intake" ? "Tell me what you're making, or ask about the brand…" : campaign.state === "clarifying" ? "Answer, or tell me more about the campaign…" : selectedLabel ? `What should change in ${selectedLabel}?` : "Ask for anything: change the plan, edit an asset, rename, set the voice…"}
+            busy={sending || !!campaign.busy || campaign.state === "generating"}
             brandId={brandId}
             sttEnabled={sttEnabled}
             extraMenu={extraMenu}

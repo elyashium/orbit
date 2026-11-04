@@ -19,6 +19,14 @@ export function clip(s: string, tokens: number) {
   return s.length <= max ? s : s.slice(0, max) + "\n…[trimmed]";
 }
 
+/** Shorten text a person will read (chat, step labels, memory panel): cut at a word, add "…". */
+export function short(s: string, chars: number) {
+  const t = s.replace(/\s+/g, " ").trim();
+  if (t.length <= chars) return t;
+  const cut = t.slice(0, chars);
+  return `${cut.slice(0, cut.lastIndexOf(" ") > chars * 0.6 ? cut.lastIndexOf(" ") : chars).replace(/[\s,;:.]+$/, "")}…`;
+}
+
 // ---- per-model token budget (sliding 60s window) ----
 const windows = new Map<string, { t: number; n: number }[]>();
 const used = (model: string) => {
@@ -101,14 +109,62 @@ export interface JsonCall {
 /** Providers that rejected stream_options (they still stream; usage may arrive another way). */
 const noStreamOptions = new Set<string>();
 
+/**
+ * Why a model call finally failed, in a form the chat can explain: the provider is down or timing
+ * out, the key is wrong, a configured model isn't available on it, or the rate limit won't clear.
+ */
+export class ProviderError extends Error {
+  constructor(
+    message: string,
+    readonly kind: "unavailable" | "auth" | "model" | "limit",
+    readonly model?: string,
+    readonly role?: string,
+  ) {
+    super(message);
+  }
+}
+
+const ROLE_SETTING: Record<string, string> = { fast: "MODEL_FAST", smart: "MODEL_SMART", writer: "MODEL_WRITER", bulk: "MODEL_FAST" };
+
+/**
+ * A failure the marketer can understand and act on, instead of a raw provider error.
+ * "chat" is a reply to a message (send it again); "asset" is shown on one asset (use Retry).
+ */
+export function explainFailure(e: unknown, where: "chat" | "asset" = "chat"): string {
+  const next = where === "chat" ? "Nothing was changed; send your message again in a minute." : "Use Retry when it's back.";
+  if (e instanceof ProviderError) {
+    if (e.kind === "model")
+      return `The model "${e.model}" isn't available on this API key. Set ${ROLE_SETTING[e.role ?? ""] ?? "the model settings"} in .env.local to a model your key can use, then restart Orbit.${where === "chat" ? " Nothing was changed." : ""}`;
+    if (e.kind === "auth") return `The API key was rejected. Check OPENAI_API_KEY in .env.local, then restart Orbit.${where === "chat" ? " Nothing was changed." : ""}`;
+    if (e.kind === "limit") return `The AI provider's rate limit didn't clear after several tries. ${next}`;
+    return `The AI provider isn't responding right now (I tried a few times). ${next}`;
+  }
+  return `Something went wrong: ${(e as Error).message}`;
+}
+
+/** Cuts a request off when the provider sends nothing for `ms`; each received chunk resets the clock. */
+function idleTimeout(ms: number) {
+  const ac = new AbortController();
+  let timer = setTimeout(() => ac.abort(new Error(`timed out: no response for ${Math.round(ms / 1000)}s`)), ms);
+  return {
+    signal: ac.signal,
+    touch: () => (clearTimeout(timer), (timer = setTimeout(() => ac.abort(new Error(`timed out: no data for ${Math.round(ms / 1000)}s`)), ms))),
+    done: () => clearTimeout(timer),
+  };
+}
+
+/** Wait before retrying after a server error or dropped connection: 1s, 2s, 4s… (max 8s). */
+const backoff = (attempt: number) => sleep(Math.min(8000, 1000 * 2 ** (attempt - 1)));
+
 /** Read an OpenAI-style SSE stream into the same shape as a normal response. */
-async function readStream(res: Response, onDelta: (soFar: string) => void) {
+async function readStream(res: Response, onDelta: (soFar: string) => void, touch: () => void = () => {}) {
   const reader = res.body!.getReader();
   const decoder = new TextDecoder();
   let buf = "", content = "", finish: string | null = null, usage: any = null, id = "";
   for (;;) {
     const { value, done } = await reader.read();
     if (done) break;
+    touch();
     buf += decoder.decode(value, { stream: true });
     let nl: number;
     while ((nl = buf.indexOf("\n")) >= 0) {
@@ -245,13 +301,16 @@ export async function callJson<T>(call: JsonCall): Promise<T> {
       attempt,
     };
 
+    const clock = idleTimeout(config.llm.timeoutMs);
     try {
       const res = await fetch(`${config.llm.baseUrl}/chat/completions`, {
         method: "POST",
         headers: { Authorization: `Bearer ${config.llm.apiKey}`, "Content-Type": "application/json" },
         body: JSON.stringify(body),
+        signal: clock.signal,
       });
-      const json = (res.ok && call.onDelta ? await readStream(res, call.onDelta) : await res.json().catch(() => ({}))) as any;
+      const json = (res.ok && call.onDelta ? await readStream(res, call.onDelta, clock.touch) : await res.json().catch(() => ({}))) as any;
+      clock.done();
       trace.ms = Date.now() - started;
       trace.response = json;
       if (!res.ok) {
@@ -280,7 +339,14 @@ export async function callJson<T>(call: JsonCall): Promise<T> {
           noTemperature.add(model); // remember, and retry right away without it
           continue;
         }
-        if (res.status >= 500 || /json_validate_failed|failed_generation/.test(lastError)) continue;
+        if (res.status >= 500 || /json_validate_failed|failed_generation/.test(lastError)) {
+          await backoff(attempt);
+          continue;
+        }
+        // Not worth retrying: say what's wrong in terms the marketer can act on.
+        if (res.status === 401 || res.status === 403) throw Object.assign(new ProviderError(lastError, "auth", model, call.role), { fatal: true });
+        if (/model_not_found|does not exist|not have access to (the )?model|unknown model|invalid model/i.test(`${json?.error?.code ?? ""} ${lastError}`))
+          throw Object.assign(new ProviderError(lastError, "model", model, call.role), { fatal: true });
         throw Object.assign(new Error(lastError), { fatal: true });
       }
       const u = json.usage ?? {};
@@ -310,16 +376,21 @@ export async function callJson<T>(call: JsonCall): Promise<T> {
         store.appendTrace(trace);
       }
     } catch (e) {
+      clock.done();
+      // An abort carries the timeout reason; a dropped connection is "fetch failed".
+      const message = clock.signal.aborted ? String((clock.signal.reason as Error)?.message ?? "timed out") : (e as Error).message;
       if (!trace.error) {
-        trace.error = (e as Error).message;
+        trace.error = message;
         trace.ms = Date.now() - started;
         store.appendTrace(trace);
       }
-      lastError = (e as Error).message;
-      if ((e as { fatal?: boolean }).fatal || attempt >= 3) throw e;
+      lastError = message;
+      if ((e as { fatal?: boolean }).fatal) throw e;
+      if (attempt >= 3) throw new ProviderError(`Model call failed after ${attempt} tries: ${lastError}`, "unavailable", model, call.role);
+      await backoff(attempt);
     }
   }
-  throw new Error(`Model call failed after retries: ${lastError}`);
+  throw new ProviderError(`Model call failed after retries: ${lastError}`, /^429/.test(lastError) ? "limit" : "unavailable", undefined, call.role);
 }
 
 /** Run async work over items with bounded concurrency. */

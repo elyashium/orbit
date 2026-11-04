@@ -3,7 +3,7 @@ import { digests, markUsed, memories } from "./memory.js";
 import { reflect } from "./reflect.js";
 import { config } from "./config.js";
 import { assetText, blockedTerms, brandPrefix, channelReminder, evidenceLane, exceptionsFor, exemplarLane, imageQuestionContext, lintDeterministic, memoriesFor, memoryLane, notesLane } from "./context.js";
-import { callJson, clip, pool } from "./llm.js";
+import { callJson, clip, explainFailure, pool, short } from "./llm.js";
 import { history } from "./history.js";
 import { deltaSender, emit } from "./live.js";
 import { recordOverride } from "./overrides.js";
@@ -323,7 +323,7 @@ function findAsset(c: Campaign, target: unknown, selectedAssetId?: string) {
 
 export const STEP_LABEL: Record<string, (args: Record<string, unknown>) => string> = {
   plan: () => "Reading the brief against the brand",
-  web_search: (x) => `Searching the web: “${clip(String(x.query ?? ""), 14)}”`,
+  web_search: (x) => `Searching the web: “${short(String(x.query ?? ""), 60)}”`,
   read_url: (x) => `Reading ${String(x.url ?? "the page").replace(/^https?:\/\/(www\.)?/, "").split("/")[0]}`,
   ask_brand: (x) => `Looking it up: “${String(x.question ?? "").slice(0, 60)}”`,
   answer: () => "Planning with your answers",
@@ -595,6 +595,9 @@ export async function runTool(c: Campaign, tool: string, args: Record<string, un
 export async function approve(c: Campaign, revision: number) {
   const plan = currentPlan(c);
   if (!plan || plan.revision !== revision) throw new Error("That plan revision is out of date; review the latest one.");
+  // Only a plan that's waiting can be approved. A second click (or tab) must not start a second
+  // writing run, and approving again after writing must not wipe the written assets.
+  if (c.state !== "planned") throw Object.assign(new Error(c.state === "generating" ? "Already writing this plan." : "This plan is already approved. Change the plan in chat to write a new version."), { status: 409 });
   c.approvedRevision = revision;
   c.state = "generating";
   c.assets = plan.assets.map((p) => ({ id: p.id, planned: p, status: "queued", revisions: [] }));
@@ -645,13 +648,23 @@ async function generateAll(campaignId: string, only?: string[]) {
       await writeAsset(c, brand, asset);
     } catch (e) {
       asset.status = "failed";
-      asset.error = (e as Error).message;
+      asset.error = explainFailure(e, "asset");
     }
     store.saveCampaign(c);
   });
   c.state = "review";
   const ready = c.assets.filter((a) => a.status === "ready").length;
-  say(c, `Done: ${ready} of ${c.assets.length} assets ready${ready < c.assets.length ? "; the rest need attention (see their checks)" : ""}. Select one on the right to preview, or ask for changes here.`);
+  const failed = c.assets.filter((a) => a.status === "failed");
+  const attention = c.assets.length - ready - failed.length;
+  say(
+    c,
+    [
+      `Done: ${ready} of ${c.assets.length} assets ready.`,
+      attention ? `${attention} need${attention === 1 ? "s" : ""} attention (see ${attention === 1 ? "its" : "their"} checks).` : "",
+      failed.length ? `${failed.length} couldn't be written. ${failed[0].error ?? "The model call failed."}` : "",
+      ready ? "Select one on the right to preview, or ask for changes here." : "",
+    ].filter(Boolean).join(" "),
+  );
   store.saveCampaign(c);
   // Learn from this campaign in the background; it never holds up the chat.
   void reflect(c).catch((e) => console.warn("Reflection failed:", (e as Error).message));
@@ -1030,7 +1043,7 @@ export async function retryAsset(c: Campaign, assetId: string) {
   asset.error = undefined;
   await writeAsset(c, brandOf(c), asset).catch((e) => {
     asset.status = "failed";
-    asset.error = (e as Error).message;
+    asset.error = explainFailure(e, "asset");
   });
 }
 

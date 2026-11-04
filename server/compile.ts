@@ -343,7 +343,7 @@ function consolidateRules(perDoc: { doc: string; tier: Tier; role: string; ex: E
   const multiWords = new Set(rules.flatMap((r) => r.phrases ?? []).filter((p) => p.includes(" ")).flatMap((p) => p.toLowerCase().split(" ")));
   for (const r of rules) if (r.phrases) r.phrases = r.phrases.filter((p) => p.includes(" ") || p === "#" || !multiWords.has(p.toLowerCase()));
   // Single generic words are only enforced mechanically when the source is legal or explicitly says "banned".
-  const explicit = /(banned|ban|never (use|say)|do not (use|say)|not approved|refused)/i;
+  const explicit = /\b(banned|ban|never (use|say)|do not (use|say)|not approved|refused)\b/i;
   for (const r of rules)
     if (r.phrases && r.kind === "banned_phrase")
       r.phrases = r.phrases.filter((p) => p.includes(" ") || p === "#" || r.tier === "legal" || explicit.test(r.source.quote));

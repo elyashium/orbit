@@ -7,7 +7,7 @@ import {
 } from "./agent.js";
 import { compileBrand, pendingChanges, rollbackBrand, sampleBriefs } from "./compile.js";
 import { history } from "./history.js";
-import { temperatureIgnoredBy } from "./llm.js";
+import { explainFailure, temperatureIgnoredBy } from "./llm.js";
 import { recordBrand, recordCampaign } from "./versions.js";
 import { config, PRICES } from "./config.js";
 import { blockedTerms, resetIndex } from "./context.js";
@@ -28,10 +28,14 @@ app.use(express.json({ limit: "30mb" }));
 app.disable("x-powered-by");
 
 // Only this app's own pages may call the API (it runs on this machine, for one person).
+// - Origin: another website's page in your browser can't post to it.
+// - Host: a website that points its own name at 127.0.0.1 ("DNS rebinding") looks same-origin to the
+//   browser, which then sends no Origin header; the Host header still carries the site's name.
+const LOCAL = "(127\\.0\\.0\\.1|localhost|\\[::1\\])(:\\d+)?";
 app.use((req, res, next) => {
   const origin = req.headers.origin;
-  const allowed = !origin || /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin);
-  if (!allowed) return res.status(403).json({ error: "Forbidden origin" });
+  if (origin && !new RegExp(`^http://${LOCAL}$`).test(origin)) return res.status(403).json({ error: "Forbidden origin" });
+  if (!new RegExp(`^${LOCAL}$`).test(req.headers.host ?? "")) return res.status(403).json({ error: "Forbidden host" });
   next();
 });
 
@@ -46,7 +50,7 @@ function runInBackground(c: Campaign, label: string, work: () => Promise<void>) 
     try {
       await work();
     } catch (e) {
-      c.messages.push({ id: newId("m"), role: "assistant", text: `Something went wrong: ${(e as Error).message}`, at: new Date().toISOString() });
+      c.messages.push({ id: newId("m"), role: "assistant", text: explainFailure(e), at: new Date().toISOString() });
     } finally {
       c.busy = undefined;
       store.saveCampaign(c);
@@ -62,6 +66,9 @@ function titleOf(brief: string): string {
   const first = brief.split("\n").map((l) => l.trim()).find((l) => l.length > 15 && !/^\W*(from|to|date|cc|status|reviewers)\W*:/i.test(l));
   return clean(heading ?? re ?? first ?? "") || "New campaign";
 }
+
+/** The agent is working on this campaign: a reply in progress, or assets being written. */
+const working = (c: Campaign) => !!c.busy || c.state === "generating";
 
 const notFound = (what: string) => Object.assign(new Error(`${what} not found`), { status: 404 });
 function mustCampaign(id: string) {
@@ -432,7 +439,7 @@ app.patch("/api/campaigns/:id", wrap((req, res) => {
 /** Replace the brief (edited or uploaded on the Brief card); with replan, plan again from it. */
 app.put("/api/campaigns/:id/brief", wrap((req, res) => {
   const c = mustCampaign(req.params.id);
-  if (c.busy || c.state === "generating") return res.status(409).json({ error: "Wait until the agent finishes." });
+  if (working(c)) return res.status(409).json({ error: "Wait until the agent finishes." });
   const brief = String(req.body?.brief ?? "").trim().slice(0, 60_000);
   if (!brief) return res.status(400).json({ error: "The brief is empty." });
   c.brief = brief;
@@ -448,7 +455,7 @@ app.put("/api/campaigns/:id/brief", wrap((req, res) => {
 /** Delete a campaign (its traces stay in the log, so costs remain auditable). */
 app.delete("/api/campaigns/:id", wrap((req, res) => {
   const c = mustCampaign(req.params.id);
-  if (c.busy || c.state === "generating") return res.status(409).json({ error: "Wait until the agent finishes before deleting." });
+  if (working(c)) return res.status(409).json({ error: "Wait until the agent finishes before deleting." });
   store.deleteCampaign(c.id);
   // Its notes, its lessons and its turn history go with it.
   memories.dropCampaign(c.id);
@@ -459,7 +466,8 @@ app.delete("/api/campaigns/:id", wrap((req, res) => {
 
 app.post("/api/campaigns/:id/messages", wrap((req, res) => {
   const c = mustCampaign(req.params.id);
-  if (c.busy) return res.status(409).json({ error: "The agent is still working; wait for it to finish." });
+  if (working(c))
+    return res.status(409).json({ error: c.state === "generating" ? "I'm still writing the assets. Ask for changes as soon as they're done." : "The agent is still working; wait for it to finish." });
   const text = String(req.body.text ?? "").trim();
   if (!text) return res.status(400).json({ error: "Empty message" });
   if (text.length > 60_000) return res.status(413).json({ error: "That message is too long (over 60,000 characters). Attach it as a file on the Brief card instead." });
@@ -477,7 +485,7 @@ app.get("/api/campaigns/:id/estimate", wrap((req, res) => res.json(estimatePlan(
 
 app.post("/api/campaigns/:id/style", wrap((req, res) => {
   const c = mustCampaign(req.params.id);
-  if (c.busy) return res.status(409).json({ error: "The agent is still working." });
+  if (working(c)) return res.status(409).json({ error: "The agent is still working." });
   const st = req.body?.style ?? {};
   const creativity = Number.isFinite(Number(st.creativity)) ? Math.min(1.2, Math.max(0, Number(st.creativity))) : undefined;
   setStyle(c, { tone: st.tone || undefined, length: st.length || undefined, perspective: st.perspective || undefined, notes: st.notes || undefined, creativity });
@@ -487,7 +495,7 @@ app.post("/api/campaigns/:id/style", wrap((req, res) => {
 
 app.post("/api/campaigns/:id/restyle", wrap((req, res) => {
   const c = mustCampaign(req.params.id);
-  if (c.busy) return res.status(409).json({ error: "The agent is still working." });
+  if (working(c)) return res.status(409).json({ error: "The agent is still working." });
   runInBackground(c, "Restyling assets…", () => restyleAll(c));
   res.json(c);
 }));
@@ -509,21 +517,21 @@ app.post("/api/campaigns/:id/assets/:assetId/issues/:index/restore", wrap((req, 
 /** Sign an asset off for publishing (or take the sign-off back). */
 app.post("/api/campaigns/:id/assets/:assetId/signoff", wrap((req, res) => {
   const c = mustCampaign(req.params.id);
-  if (c.busy) return res.status(409).json({ error: "The agent is still working." });
+  if (working(c)) return res.status(409).json({ error: "The agent is still working." });
   signOff(c, req.params.assetId, req.body?.on !== false);
   res.json(c);
 }));
 
 app.post("/api/campaigns/:id/assets/:assetId/fix", wrap((req, res) => {
   const c = mustCampaign(req.params.id);
-  if (c.busy) return res.status(409).json({ error: "The agent is still working." });
+  if (working(c)) return res.status(409).json({ error: "The agent is still working." });
   runInBackground(c, "Fixing the flagged issues…", () => fixAsset(c, req.params.assetId, !!req.body?.includeNotes));
   res.json(c);
 }));
 
 app.post("/api/campaigns/:id/assets/:assetId/recheck", wrap((req, res) => {
   const c = mustCampaign(req.params.id);
-  if (c.busy) return res.status(409).json({ error: "The agent is still working." });
+  if (working(c)) return res.status(409).json({ error: "The agent is still working." });
   runInBackground(c, "Re-checking against the current brand rules…", () => recheckAsset(c, req.params.assetId));
   res.json(c);
 }));
@@ -535,7 +543,7 @@ app.post("/api/campaigns/:id/assets/:assetId/alternatives", wrap(async (req, res
 
 app.post("/api/campaigns/:id/assets/:assetId/apply", wrap((req, res) => {
   const c = mustCampaign(req.params.id);
-  if (c.busy) return res.status(409).json({ error: "The agent is still working." });
+  if (working(c)) return res.status(409).json({ error: "The agent is still working." });
   const text = String(req.body?.text ?? "").trim();
   if (!text) return res.status(400).json({ error: "Nothing to apply" });
   runInBackground(c, "Swapping it in and re-checking…", () => applyAlternative(c, req.params.assetId, text));
@@ -544,13 +552,14 @@ app.post("/api/campaigns/:id/assets/:assetId/apply", wrap((req, res) => {
 
 app.post("/api/campaigns/:id/approve", wrap(async (req, res) => {
   const c = mustCampaign(req.params.id);
-  if (c.busy) return res.status(409).json({ error: "The agent is still working." });
+  if (working(c)) return res.status(409).json({ error: "The agent is still working." });
   await approve(c, Number(req.body.revision));
   res.json(c);
 }));
 
 app.post("/api/campaigns/:id/assets/:assetId/undo", wrap((req, res) => {
   const c = mustCampaign(req.params.id);
+  if (working(c)) return res.status(409).json({ error: "The agent is still working." });
   undoAsset(c, req.params.assetId);
   store.saveCampaign(c);
   res.json(c);
@@ -558,6 +567,7 @@ app.post("/api/campaigns/:id/assets/:assetId/undo", wrap((req, res) => {
 
 app.post("/api/campaigns/:id/assets/:assetId/retry", wrap((req, res) => {
   const c = mustCampaign(req.params.id);
+  if (working(c)) return res.status(409).json({ error: "The agent is still working." });
   runInBackground(c, "Rewriting asset…", () => retryAsset(c, req.params.assetId));
   res.json(c);
 }));
@@ -575,7 +585,7 @@ app.get("/api/history/:docId/:v", wrap((req, res) => (mustDoc(req.params.docId),
 
 app.post("/api/campaigns/:id/restore", wrap((req, res) => {
   const c = mustCampaign(req.params.id);
-  if (c.busy || c.state === "generating") return res.status(409).json({ error: "Wait until the agent finishes." });
+  if (working(c)) return res.status(409).json({ error: "Wait until the agent finishes." });
   restoreCampaignVersion(c, Number(req.body?.v));
   store.saveCampaign(c);
   res.json(c);

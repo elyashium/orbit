@@ -1,6 +1,6 @@
 import { config } from "./config.js";
 import { neutralize } from "./guard.js";
-import { callJson, clip } from "./llm.js";
+import { callJson, clip, short } from "./llm.js";
 import { brandPrefix } from "./context.js";
 import { newId, store } from "./store.js";
 import type { Brand, Campaign, WebNote } from "../shared/types.js";
@@ -15,6 +15,32 @@ import type { Brand, Campaign, WebNote } from "../shared/types.js";
  */
 
 export const webOn = () => !!config.firecrawlKey;
+/** A web search or page read that takes longer than this is given up on (research is optional). */
+const FIRECRAWL_TIMEOUT_MS = 60_000;
+
+/** What went wrong with the web service, in words the marketer can act on. */
+function webProblem(status: number, what: string): string {
+  if (status === 401 || status === 403) return `${what} isn't working: the Firecrawl key was rejected. Check FIRECRAWL_API_KEY in .env.local.`;
+  if (status === 402) return `${what} isn't working: the Firecrawl account is out of credits.`;
+  if (status === 429) return `${what} is rate-limited right now. Try again in a minute.`;
+  return `${what} failed (the web service returned ${status}). Try again in a minute.`;
+}
+
+/** Call Firecrawl; a timeout or dropped connection becomes a readable error. */
+async function firecrawl(path: string, body: unknown): Promise<{ res: Response; json: any }> {
+  try {
+    const res = await fetch(`https://api.firecrawl.dev/v2/${path}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${config.firecrawlKey}`, "Content-Type": "application/json" },
+      signal: AbortSignal.timeout(FIRECRAWL_TIMEOUT_MS),
+      body: JSON.stringify(body),
+    });
+    return { res, json: await res.json().catch(() => ({})) };
+  } catch (e) {
+    const timedOut = (e as Error).name === "TimeoutError" || (e as Error).name === "AbortError";
+    throw new Error(timedOut ? "The web service took too long to answer. Try again in a minute." : "Couldn't reach the web service. Check the internet connection and try again.");
+  }
+}
 
 export interface WebResult { url: string; title: string; snippet: string; date?: string; markdown?: string; kind: "news" | "web" }
 
@@ -43,12 +69,7 @@ export async function webSearch(query: string, opts: { recent?: boolean; limit?:
   if (opts.recent) body.tbs = "sbd:1,qdr:m";
   if (opts.read) body.scrapeOptions = { formats: ["markdown"], onlyMainContent: true };
   const started = Date.now();
-  const res = await fetch("https://api.firecrawl.dev/v2/search", {
-    method: "POST",
-    headers: { Authorization: `Bearer ${config.firecrawlKey}`, "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  const json = (await res.json().catch(() => ({}))) as any;
+  const { res, json } = await firecrawl("search", body);
   const raw: any[] = [...(json?.data?.news ?? []).map((r: any) => ({ ...r, kind: "news" })), ...(json?.data?.web ?? []).map((r: any) => ({ ...r, kind: "web" }))];
   // The same story often comes back as news and as a web page: keep one per URL.
   const seen = new Set<string>();
@@ -64,7 +85,7 @@ export async function webSearch(query: string, opts: { recent?: boolean; limit?:
     });
   }
   trace("web.search", opts.campaignId, opts.brandId, body, { status: res.status, results: results.map((r) => ({ url: r.url, title: r.title, date: r.date })) }, res.ok, Date.now() - started, json?.creditsUsed);
-  if (!res.ok) throw new Error(`Web search failed (${res.status}): ${String(json?.error ?? "").slice(0, 120)}`);
+  if (!res.ok) throw new Error(webProblem(res.status, "Web search"));
   cache.set(key, { at: Date.now(), results });
   return results;
 }
@@ -74,14 +95,10 @@ export async function readUrl(url: string, ctx: { campaignId?: string; brandId?:
   if (!webOn()) throw new Error("Reading links is off (no FIRECRAWL_API_KEY).");
   if (!/^https?:\/\/[^\s/]+\.[^\s]+/i.test(url)) throw new Error("That doesn't look like a web address.");
   const started = Date.now();
-  const res = await fetch("https://api.firecrawl.dev/v2/scrape", {
-    method: "POST",
-    headers: { Authorization: `Bearer ${config.firecrawlKey}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ url, formats: ["markdown"], onlyMainContent: true }),
-  });
-  const json = (await res.json().catch(() => ({}))) as any;
+  const { res, json } = await firecrawl("scrape", { url, formats: ["markdown"], onlyMainContent: true });
   trace("web.read", ctx.campaignId, ctx.brandId, { url }, { status: res.status, title: json?.data?.metadata?.title }, res.ok, Date.now() - started, json?.creditsUsed);
-  if (!res.ok || !json?.data?.markdown) throw new Error(`Couldn't read that page (${res.status}).`);
+  if (!res.ok) throw new Error(webProblem(res.status, "Reading that page"));
+  if (!json?.data?.markdown) throw new Error("That page had no readable text.");
   const m = json.data.metadata ?? {};
   return { url, kind: "web", title: String(m.title ?? url).slice(0, 160), date: m.publishedTime ?? m["article:published_time"], snippet: String(m.description ?? "").slice(0, 400), markdown: neutralize(String(json.data.markdown)) };
 }
@@ -94,7 +111,7 @@ export async function readUrl(url: string, ctx: { campaignId?: string; brandId?:
 export async function researchTopic(c: Campaign, brand: Brand, question: string, opts: { recent?: boolean; url?: string } = {}): Promise<WebNote> {
   const ctx = { campaignId: c.id, brandId: brand.id };
   const pages = opts.url ? [await readUrl(opts.url, ctx)] : await webSearch(question, { ...opts, limit: 4, read: true, ...ctx });
-  if (!pages.length) throw new Error(`Nothing came up on the web for "${clip(question, 20)}".`);
+  if (!pages.length) throw new Error(`Nothing came up on the web for "${short(question, 80)}".`);
   const material = pages
     .slice(0, 5)
     .map((p, i) => `[${i + 1}] ${p.title} — ${p.url}${p.date ? ` (${p.date})` : ""}\n${clip(p.markdown || p.snippet, 900)}`)

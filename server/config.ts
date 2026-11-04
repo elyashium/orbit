@@ -27,6 +27,8 @@ export const config = {
     maxRequestTokens: Number(process.env.LLM_MAX_REQUEST_TOKENS || 60000),
     /** Size of the brand prefix every prompt starts with (identical across calls, so it caches). */
     kernelTokens: Number(process.env.LLM_KERNEL_TOKENS || 3500),
+    /** A call that sends nothing for this long is cut off and retried (a hung provider must not hang a chat). */
+    timeoutMs: Number(process.env.LLM_TIMEOUT_MS || 120000),
     /** Send prompt_cache_key (OpenAI routes same-key requests to the same cache). auto = only for api.openai.com. */
     cacheKey: (process.env.LLM_CACHE_KEY || "auto") as "auto" | "on" | "off",
     models: {

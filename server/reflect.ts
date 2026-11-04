@@ -1,7 +1,7 @@
 import { Annotation, END, START, StateGraph, type LangGraphRunnableConfig } from "@langchain/langgraph";
 import type { Campaign, CampaignDigest, Memory } from "../shared/types.js";
 import { memoryStore } from "./graph/store.js";
-import { callJson, clip } from "./llm.js";
+import { callJson, clip, short } from "./llm.js";
 import { digests, memories } from "./memory.js";
 import { newId, store } from "./store.js";
 
@@ -120,7 +120,7 @@ async function learnNode(s: State): Promise<Partial<State>> {
       scope: ["linkedin", "x", "email", "blog", "landing"].includes(String(x.scope)) ? String(x.scope) : "all",
       origin: `Noticed in “${c.title}”`,
       status: "suggested",
-      evidence: clip(String(x.evidence ?? ""), 60),
+      evidence: short(String(x.evidence ?? ""), 230),
       createdAt: now(),
     };
     memories.save(m, "suggested", m.evidence);
@@ -130,7 +130,7 @@ async function learnNode(s: State): Promise<Partial<State>> {
   for (const x of out.contested ?? []) {
     const m = active[Number(x?.memory) - 1];
     if (!m) continue;
-    m.review = { kind: "contested", reason: `Your edits in “${c.title}” went against this: ${clip(String(x.evidence ?? ""), 40)}` };
+    m.review = { kind: "contested", reason: `Your edits in “${c.title}” went against this: ${short(String(x.evidence ?? ""), 150)}` };
     memories.save(m, "flagged", m.review.reason);
   }
   return { suggested };

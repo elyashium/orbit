@@ -170,7 +170,8 @@ export function channelReminder(brand: Brand, platform: PlannedAsset["platform"]
  */
 /** The wording a qualified claim's note requires, when it names one: `…the exact qualifier "in X lab benchmarks, 2026"`. */
 export function requiredQualifier(note?: string): string | undefined {
-  const m = note?.match(/qualifier[^“"”]{0,60}[“"]([^”"]{6,80})[”"]/i);
+  // Legal phrases it many ways: "the exact qualifier …", "must say …", "must keep …", "always include …".
+  const m = note?.match(/(?:qualifier|must (?:say|include|keep|carry|contain|use)|always (?:say|include|keep)|same sentence as)[^“"”]{0,60}[“"]([^”"]{4,80})[”"]/i);
   return m?.[1].toLowerCase().replace(/[.\s]+$/, "") || undefined;
 }
 

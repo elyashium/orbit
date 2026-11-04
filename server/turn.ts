@@ -20,7 +20,7 @@ import { memoryStore } from "./graph/store.js";
 import { claimConflict } from "./guard.js";
 import { history } from "./history.js";
 import { deltaSender, emit } from "./live.js";
-import { callJson, clip } from "./llm.js";
+import { callJson, clip, explainFailure, ProviderError, short } from "./llm.js";
 import { rememberNotes, rememberPreferences, type Remembered } from "./memory.js";
 import { newId, store } from "./store.js";
 import { webOn } from "./web.js";
@@ -166,7 +166,7 @@ async function decide(s: State): Promise<Partial<State>> {
       "You only make marketing for this brand. Something unrelated (a poem, homework, code) gets a friendly one-line no and one campaign this brand would really run for its usual audience (never a mash-up with the off-topic request); gibberish gets \"Didn't catch that\" and what you can do.\n" +
       TOOLS +
       "\nmemories: durable preferences for FUTURE campaigns (\"from now on\", \"always\", \"never\", \"in general\"). scope: the one channel it's about (linkedin, x, email, blog, landing) or \"all\". level: \"you\" only when it's about how the marketer writes for every brand (their spelling, their sign-off); otherwise \"brand\". Never deadlines or one-off details.\n" +
-      "notes: instructions or facts for THIS campaign only that should keep applying while you work on it: a launch date, a topic or claim to avoid, a person to feature, a constraint (\"no pricing in this one\", \"the launch moved to March 10\"). Never copy a brief into notes (the brief is already kept); notes are for instructions given in the conversation. Not questions, and never the same thing as a memory. Most messages have none.\n" +
+      "notes: instructions or facts for THIS campaign only that should keep applying while you work on it: a launch date, a topic or claim to avoid, a person to feature, a constraint (\"no pricing in this one\", \"the launch moved to March 10\"). Never copy a brief into notes (the brief is already kept); notes are for instructions given in the conversation. Instructions about what to do right now (\"don't write yet\", \"wait for my approval\") are not notes. Not questions, and never the same thing as a memory. Most messages have none.\n" +
       'brief: true if the message tells you something about the campaign to make (what, for whom, channels, dates, tone, or an answer to your question about it); false for questions about the brand, small talk, help and off-topic requests.\n' +
       'Return JSON with "reply" FIRST: {"reply":"...","brief":true,"actions":[{"tool":"...","args":{}}],"memories":[{"text":"...","scope":"all","level":"brand"}],"notes":[{"text":"..."}]}',
     user: [
@@ -197,7 +197,10 @@ async function remember(s: State): Promise<Partial<State>> {
   );
   // A pasted brief is already the campaign's memory: notes from it would only repeat it.
   const isBrief = c.state === "intake" && s.text.trim().split(/\s+/).length >= 40;
-  const notes = await rememberNotes(c.brandId, c.id, isBrief ? [] : (d.notes ?? []).map((n) => String(n?.text ?? "")), s.text);
+  // "Don't write yet" steers this turn; it isn't something to keep applying.
+  const steering = /\b(don'?t|do not|not yet|no need to)\b.{0,20}\b(write|draft|start|generate|approve)\b|\bwait (for|until)\b.{0,20}\b(approv|ok|go-ahead)/i;
+  const noteTexts = isBrief ? [] : (d.notes ?? []).map((n) => String(n?.text ?? "")).filter((t) => !steering.test(t));
+  const notes = await rememberNotes(c.brandId, c.id, noteTexts, s.text);
   return { remembered: { prefs, notes } };
 }
 
@@ -286,7 +289,7 @@ function guard(s: State): Partial<State> {
     if (x.tool === "add_claim" && x.args?.status !== "banned") {
       const clash = claimConflict(brand, String(x.args?.text ?? ""));
       if (clash) {
-        refusals.push(`I can't add "${clip(String(x.args?.text ?? ""), 30)}" as approved: the brand's documents mark "${clash.text}" as ${clash.status.replace("_", " ")}${clash.doc ? ` (${clash.doc})` : ""}. If legal has cleared it, update that document or the claim in the brand kit.`);
+        refusals.push(`I can't add "${short(String(x.args?.text ?? ""), 110)}" as approved: the brand's documents mark "${clash.text}" as ${clash.status.replace("_", " ")}${clash.doc ? ` (${clash.doc})` : ""}. If legal has cleared it, update that document or the claim in the brand kit.`);
         return false;
       }
     }
@@ -348,6 +351,7 @@ function postRemembered(c: Campaign, r: State["remembered"]) {
 async function act(s: State): Promise<Partial<State>> {
   const c = campaignOf(s);
   const steps = c.messages.flatMap((m) => (m.card?.type === "steps" ? m.card.steps : []));
+  const failed: { tool: string; why: string }[] = [];
   for (let i = 0; i < s.actions.length; i++) {
     const step = steps.find((x) => x.id === s.stepIds[i]);
     if (!step) continue;
@@ -357,9 +361,17 @@ async function act(s: State): Promise<Partial<State>> {
       step.status = "done";
     } catch (e) {
       step.status = "failed";
-      step.detail = (e as Error).message;
+      step.detail = e instanceof ProviderError ? explainFailure(e) : (e as Error).message;
+      failed.push({ tool: s.actions[i].tool, why: step.detail });
     }
     emit(c.id, { type: "step", id: step.id, label: step.label, status: step.status, detail: step.detail });
+    store.saveCampaign(c);
+  }
+  // A failed step gets a plain reply, so the chat never just stops on a red mark.
+  if (failed.length) {
+    const web = failed.every((f) => f.tool === "web_search" || f.tool === "read_url");
+    const why = [...new Set(failed.map((f) => f.why))].join(" ");
+    say(c, `${failed.length === steps.filter((x) => s.stepIds.includes(x.id)).length ? why : `Part of that didn't work. ${why}`}${web ? " I can still work from the brand's documents." : ""}`);
     store.saveCampaign(c);
   }
   return {};
@@ -396,10 +408,25 @@ export const forgetThread = (campaignId: string) => checkpointer.deleteThread(ca
 
 /** Handle one chat message: run the turn graph on the campaign's thread. */
 export async function handleMessage(c: Campaign, text: string, selectedAssetId?: string) {
-  await turnGraph().invoke(
-    { campaignId: c.id, text, selectedAssetId, settled: false, context: null, directive: null, remembered: null, actions: [], stepIds: [] },
-    { ...threadOf(c.id), durability: "sync" },
-  );
+  try {
+    await turnGraph().invoke(
+      { campaignId: c.id, text, selectedAssetId, settled: false, context: null, directive: null, remembered: null, actions: [], stepIds: [] },
+      { ...threadOf(c.id), durability: "sync" },
+    );
+  } catch (e) {
+    // A turn that failed with an error has already been reported in the chat. Close its thread so a
+    // later restart doesn't "resume" it and answer an old message out of nowhere. (Only a crash, where
+    // nothing was reported, leaves a turn open to resume.)
+    await closeTurn(c.id).catch(() => {});
+    throw e;
+  }
+}
+
+/** Mark the campaign's current turn as finished, wherever it stopped. */
+async function closeTurn(campaignId: string) {
+  const config = threadOf(campaignId);
+  const snap = await turnGraph().getState(config);
+  if (snap.next.length) await turnGraph().updateState(config, { actions: [] }, "act");
 }
 
 /**
@@ -416,7 +443,7 @@ export async function resumeInterruptedTurns(run: (c: Campaign, work: () => Prom
     if (!snap?.next.length) continue;
     if (snap.next.includes("act") || snap.next.includes("intercept")) {
       // Close the thread so the next message starts a fresh turn.
-      await turnGraph().updateState(config, { actions: [] }, "act");
+      await closeTurn(c.id);
       continue;
     }
     resumed.add(c.id);

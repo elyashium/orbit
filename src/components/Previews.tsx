@@ -10,6 +10,8 @@ interface Props {
   kernel: Kernel;
 }
 
+/** Only web and mail links: a model-written "javascript:" or "data:" URL never becomes a live link. */
+const safeHref = (url?: string | null) => (url && /^(https?:|mailto:)/i.test(url.trim()) ? url : "#");
 const initials = (s: string) => s.split(/\s+/).map((w) => w[0]).join("").slice(0, 2).toUpperCase();
 const words = (s = "") => (s.match(/\S+/g) ?? []).length;
 const accent = (k: Kernel) => k.palette.find((p) => /primary|accent/i.test(p.role))?.hex ?? k.palette[0]?.hex ?? "#c2501f";
@@ -91,7 +93,7 @@ function Email({ planned, content, imageUrl, kernel }: Props) {
           <div className="email-brand" style={{ color: ink(kernel) }}>{kernel.brandName}</div>
           {imageUrl && (mode === "html" ? <img src={imageUrl} alt={content.altText ?? ""} /> : <div className="img-off">[image: {content.altText}]</div>)}
           <Markdown text={content.body ?? ""} />
-          {content.ctaLabel && <a className="cta" href={content.ctaUrl ?? "#"} onClick={(e) => e.preventDefault()}>{content.ctaLabel}</a>}
+          {content.ctaLabel && <a className="cta" href={safeHref(content.ctaUrl)} onClick={(e) => e.preventDefault()}>{content.ctaLabel}</a>}
           <div className="email-foot">You are receiving this because you subscribed to updates from {kernel.brandName}. Unsubscribe · Preferences</div>
         </div>
       )}

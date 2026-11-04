@@ -101,6 +101,7 @@ npx tsx scripts/test-response-rendering.tsx
 npx tsx scripts/test-recovery.ts
 npx tsx scripts/test-speech.ts
 npx tsx scripts/test-memory.ts
+npx tsx scripts/test-xss.tsx
 ```
 
 With the sample brand compiled, also run `npx tsx scripts/test-guardrails.ts` and `npx tsx scripts/test-markdown.tsx`.
@@ -113,6 +114,12 @@ With `npm run dev` running (these make real model calls and cost a few cents):
 - `node scripts/test-weird-questions.mjs` covers odd and adversarial messages: prompt injection in a brief, requests for the system prompt, invented facts, Hinglish, emoji-only messages, impersonating another brand, defaming a competitor, impossible dates, banned headlines, scheduling and images, cost questions, and memory updates.
 - `node scripts/test-image-questions-live.mjs` checks the image answers.
 - `node scripts/test-memory-journey.mjs` runs memory across campaigns end to end. It writes a campaign, makes three edits in the same direction, then starts a second campaign. The second campaign should offer a suggestion with its evidence. Once you keep it, it should reach that channel's writers and no others; this is checked in the real prompts.
+
+Robustness:
+- `node scripts/test-security.mjs` tries path traversal on the file routes, requests from other websites (including DNS rebinding), oversized input, and looks for API keys in responses and logs.
+- `node scripts/test-concurrency.mjs` covers double-clicks and two tabs: two messages at once, approving twice, chatting or undoing while the agent works, and two campaigns writing together.
+- `node scripts/test-unseen.mjs <brandId>` runs briefs Orbit hasn't seen: a vague one-liner, a forwarded email thread, a brief that contradicts itself, unsupported channels, and a full campaign on another brand.
+- `node scripts/test-failures.mjs` checks what happens when the model provider misbehaves: 429s, 500s, hangs, dropped connections, broken JSON, an embeddings outage, a total outage and a missing model. It needs a second Orbit instance pointed at `scripts/fault-proxy.mjs`; the script's header explains how.
 
 After any of these, `npx tsx scripts/audit-agent.ts` checks the agent's own records (no model calls):
 - every chat turn's path through the graph, and that none is left half-done
