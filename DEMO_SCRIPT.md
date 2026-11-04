@@ -4,7 +4,7 @@ Aim for 6–8 minutes. Use the live app, keep the Inspector available, and label
 
 ## Before recording
 
-Start with the supplied brand compiled and the OpenAI key configured. Keep optional authentication and transcription disabled. Check the latest run costs, and pick a clean campaign. Do not show environment files or keys. Keep existing memories visible so the audience understands what context the agent already has.
+Start with the supplied brand compiled and the OpenAI key configured. Voice input is optional; leave it off unless you want to show it. Check the latest run costs, and pick a clean campaign. Do not show environment files or keys. Keep existing memories visible so the audience understands what context the agent already has.
 
 ## 0:00 — The problem
 
@@ -24,7 +24,7 @@ Select a post and ask for a shorter opening. Show its new revision, the unchange
 
 ## 4:15 — Memory across chats
 
-Save a durable style preference, open a new campaign and show it being reused. Open the memory drawer to inspect its wording and origin, then demonstrate disabling it. Distinguish that preference from a one-off deadline.
+Save a durable style preference, open a new campaign and show it being reused. Then change your mind ("actually, under 80 words") and show the chat saying the old preference was replaced. Open the memory drawer to show both, with the old one switched off, and their origin. Distinguish that preference from a one-off deadline.
 
 ## 5:15 — Open the box
 

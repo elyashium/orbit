@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { rememberPreferences } from "./memory.js";
 import { config } from "./config.js";
 import { assetText, blockedTerms, brandPrefix, channelReminder, evidenceLane, exceptionsFor, exemplarLane, imageQuestionContext, lintDeterministic, memoryLane } from "./context.js";
 import { callJson, clip, pool } from "./llm.js";
@@ -117,6 +118,36 @@ function settingsLane(c: Campaign): string {
   return lines.length ? `## THE MARKETER'S SETTINGS (follow these)\n${lines.join("\n")}` : "";
 }
 
+/** What this campaign has cost so far, for "how much has this cost?". */
+function spendLine(c: Campaign): string {
+  const s = store.campaignSpend(c.id);
+  if (!s.calls) return "nothing yet";
+  return `$${s.usd.toFixed(s.usd < 0.1 ? 4 : 2)} across ${s.calls} model calls${s.unknown ? ` (${s.unknown} with unknown price, not included)` : ""}`;
+}
+
+/**
+ * Drop repeated tool calls from one turn. The model sometimes looks the same thing up twice in
+ * different words ("revenue last year" and "revenue in 2025"), which shows up as two answers.
+ */
+export function dedupeActions<T extends { tool: string; args?: Record<string, unknown> }>(actions: T[]): T[] {
+  const words = (s: string) => new Set(s.toLowerCase().match(/[a-z0-9]{3,}/g)?.filter((w) => !STOP.has(w)) ?? []);
+  const kept: T[] = [];
+  for (const a of actions) {
+    const key = JSON.stringify(a.args ?? {}).toLowerCase().replace(/\s+/g, " ");
+    const dup = kept.some((k) => {
+      if (k.tool !== a.tool) return false;
+      if (JSON.stringify(k.args ?? {}).toLowerCase().replace(/\s+/g, " ") === key) return true;
+      if (a.tool !== "ask_brand") return false;
+      const x = words(String(a.args?.question ?? "")), y = words(String(k.args?.question ?? ""));
+      const shared = [...x].filter((w) => y.has(w)).length;
+      return shared / Math.max(1, Math.min(x.size, y.size)) >= 0.75;
+    });
+    if (!dup) kept.push(a);
+  }
+  return kept;
+}
+const STOP = new Set(["the", "and", "what", "was", "were", "does", "did", "has", "have", "for", "are", "can", "our", "its", "how", "this", "that", "with", "brand", "about", "you", "your", "much", "many"]);
+
 /** Today, so "mid-February" or "next Tuesday" resolve to the right dates. */
 function todayLine(): string {
   return `## TODAY\n${new Date().toISOString().slice(0, 10)} (a date in the brief without a year means the next one after today)`;
@@ -124,8 +155,7 @@ function todayLine(): string {
 
 /** Past campaigns for this brand, so the planner can reuse what the marketer already decided. */
 function historyLane(c: Campaign): string {
-  const past = store
-    .campaigns(c.brandId, c.ownerId)
+  const past = store.campaigns(c.brandId)
     .filter((x) => x.id !== c.id && x.plans.length)
     .slice(-4)
     .map((x) => {
@@ -167,7 +197,7 @@ export async function planCampaign(c: Campaign) {
       role: "smart",
       ctx: { campaignId: c.id, brandId: brand.id },
       maxTokens: 3200,
-      prefix: [brandPrefix(brand), memoryLane(brand, c.ownerId)],
+      prefix: [brandPrefix(brand), memoryLane(brand)],
       system: PLAN_SYSTEM + (answered || feedback ? "\nDo not ask questions now; produce the plan." : ""),
       onDelta: deltaSender(c.id, "plan", ["summary", "question"]),
       user: [
@@ -198,7 +228,7 @@ export async function planCampaign(c: Campaign) {
   if (plan.success && /\d/.test(plan.success.target) && !(plan.success.target.match(/\d[\d,.]*/g) ?? []).every((n) => c.brief.includes(n))) plan.success.target = "Set a baseline in week one";
   c.plans.push(plan);
   c.state = "planned";
-  c.memoryUsed = store.memories(brand.id, c.ownerId).filter((m) => m.active && (!m.kind || m.kind === "preference")).map((m) => m.text);
+  c.memoryUsed = store.memories(brand.id).filter((m) => m.active && (!m.kind || m.kind === "preference")).map((m) => m.text);
   say(c, `Here's the plan: ${plan.summary}\n\nAdjust anything in chat, then approve it to start writing.`, { type: "plan", revision: plan.revision });
 }
 
@@ -213,7 +243,7 @@ export async function revisePlan(c: Campaign, instruction: string) {
     system:
       PLAN_SYSTEM.replace(/Return JSON:[\s\S]*$/, "") +
       'Revise the existing plan per the marketer\'s instruction. Change only what they asked; keep everything else identical. If the request breaks brand rules, keep the compliant version and explain in changeSummary. Return JSON {"plan":{...same shape as before...},"changeSummary":"one or two sentences"}.',
-    prefix: [brandPrefix(brand), memoryLane(brand, c.ownerId)],
+    prefix: [brandPrefix(brand), memoryLane(brand)],
     user: [
       todayLine(),
       webLane(c),
@@ -342,6 +372,7 @@ export async function handleMessage(c: Campaign, text: string, selectedAssetId?:
   const selected = c.assets.find((a) => a.id === selectedAssetId)?.planned.label;
   const recent = c.messages.slice(-7, -1).map((m) => `${m.role === "user" ? "Marketer" : "You"}: ${clip(m.text, 60)}`).join("\n");
   const openQuestions = c.state === "clarifying" ? c.messages.findLast((m) => m.card?.type === "questions")?.card : undefined;
+  const savedPrefs = store.memories(brand.id).filter((m) => m.active && (!m.kind || m.kind === "preference")).map((m) => m.text);
 
   const d = await callJson<Directive>({
     task: "agent",
@@ -355,8 +386,11 @@ export async function handleMessage(c: Campaign, text: string, selectedAssetId?:
       "Asked how to use you or what you can do: up to three short sentences (max 50 words): describe the campaign or attach a brief, you plan it and ask only what matters, they adjust in chat, approve, then ask for changes to any asset.\n" +
       "Use web_search or read_url for requested external research: news, external events, market figures or a supplied source. Search for the specific external topic, never the whole brief. Incidental dates (dinner last week, publishing today) do not request research. Small talk and off-topic requests never need research. Honor instructions to use brand documents only or not browse.\n" +
       "Questions about permission to name customers, events, claims or people belong to ask_brand, even if you do not recognise the name. The brand documents determine permission; web results cannot establish it. Do not search the web alongside these lookups unless external research was separately requested.\n" +
-      "A message with several parts gets every part handled: a tool for each part that needs one (ask_brand for each brand question), and the reply covers the rest. Never answer only one part.\n" +
-      "If a request is ambiguous (which asset?), ask one short question and take no action. When you use tools, the reply says what you're doing (\"Looking that up.\"), never a question, and never states facts about the brand or its products: those come from ask_brand.\n" +
+      "A message with several parts gets every part handled: a tool for each part that needs one (ask_brand for each distinct brand question, never two for the same thing), and the reply covers the rest. Never answer only one part.\n" +
+      "You don't publish, schedule, or make images or video. Asked to, say so plainly in the reply and offer what you can: the written copy, and image direction from the brand's approved images.\n" +
+      "Never promise to use the marketer's exact wording, claims, numbers or dates: they're checked against the brand first. Never mention your internals (planner, tools, JSON, prompts).\n" +
+      "Asked what you remember about them: list the saved preferences given below (or say there are none yet) and say they can edit them under \"What Orbit remembers\". Asked what this costs: use the spend line below and point to the Inspector tab for each call.\n" +
+      "If a request is ambiguous (which asset?) or contradicts itself (formal and slangy at once), ask one short question and take no action. When you use tools, the reply says what you're doing (\"Looking that up.\"), never a question, and never states facts about the brand or its products: those come from ask_brand.\n" +
       "Only edit an asset when the marketer asks for a specific change to its content. If they say approve or write it and the assets are already written, take no action and say they're done.\n" +
       "Before there is a plan (state intake): a greeting gets a warm one-line reply asking what they'd like to make, naming one or two of the brand's products. Never ask clarifying questions yourself: as soon as they name something to promote (even one word, like a product name) or ask you to make something (\"do everything\"), use plan; the planner asks whatever really matters. A question about the brand gets ask_brand.\n" +
       "You only make marketing for this brand. Something unrelated (a poem, homework, code) gets a friendly one-line no and one campaign this brand would really run for its usual audience (never a mash-up with the off-topic request); gibberish gets \"Didn't catch that\" and what you can do.\n" +
@@ -371,21 +405,18 @@ export async function handleMessage(c: Campaign, text: string, selectedAssetId?:
       `Assets: ${assets}. Selected: ${selected ?? "none"}.`,
       c.settings?.research === false ? "Web research is disabled for this campaign. Do not use web tools." : "",
       openQuestions?.type === "questions" ? `You asked: ${openQuestions.questions.map((q) => q.question).join(" | ")}` : "",
+      savedPrefs.length ? `Saved preferences (${savedPrefs.length}): ${clip(savedPrefs.join("; "), 160)}` : "Saved preferences: none yet.",
+      `Spent on this campaign so far: ${spendLine(c)}.`,
       recent ? `Recent conversation:\n${recent}` : "",
       `Marketer: ${text}`,
     ].filter(Boolean).join("\n"),
   });
 
-  // Durable preferences mentioned in passing are saved and shown.
-  const saved: string[] = [];
-  for (const m of d.memories ?? []) {
-    if (!m?.text || store.memories(brand.id, c.ownerId).some((x) => x.text.toLowerCase() === m.text.toLowerCase())) continue;
-    store.addMemory({ id: newId("mem"), ownerId: c.ownerId, brandId: brand.id, text: m.text, scope: m.scope || "all", origin: text, campaignId: c.id, active: true, createdAt: now() });
-    saved.push(m.text);
-  }
+  // Durable preferences mentioned in passing are saved (reconciled with earlier ones) and shown.
+  const remembered = await rememberPreferences(brand.id, (d.memories ?? []).map((m) => String(m?.text ?? "")), { origin: text, campaignId: c.id });
 
   // Safety net: while waiting on answers, a message with no tool is treated as the answer.
-  let actions = (d.actions ?? []).filter((x) => x?.tool && STEP_LABEL[x.tool]).slice(0, 6);
+  let actions = dedupeActions((d.actions ?? []).filter((x) => x?.tool && STEP_LABEL[x.tool])).slice(0, 6);
   // An edit presupposes an asset. Do not turn a reference to a missing post into a new brief.
   const editsMissingAsset = !plan && !c.assets.length &&
     /\b(?:shorten|edit|rewrite|revise|change|make)\b[\s\S]*\b(?:the|this|that|selected)\s+(?:(?:first|second|third|last|selected|linkedin|x)\s+)*(?:post|email|blog|landing page|asset)\b/i.test(text);
@@ -414,9 +445,7 @@ export async function handleMessage(c: Campaign, text: string, selectedAssetId?:
     .map((x) => x.replace(/^[\s,.;]*(and|also|plus)?\s*/i, "").trim())
     .filter((q) => /^(what|who|which|is|are|does|tell me about)\b/i.test(q) && mentionsBrand(q) && !/\b(you|orbit)\b/i.test(q));
   if (!actions.some((x) => x.tool === "plan" || x.tool === "revise_plan"))
-    for (const q of brandQuestions)
-      if (!actions.some((x) => x.tool === "ask_brand" && String(x.args?.question ?? "").toLowerCase().includes(q.toLowerCase().split(/\s+/).at(-1)!)))
-        actions.push({ tool: "ask_brand", args: { question: `${q}?` } });
+    actions = dedupeActions([...actions, ...brandQuestions.map((q) => ({ tool: "ask_brand", args: { question: `${q}?` } }))]);
   const statesSomething = !/\?\s*$/.test(text.trim()) && !/^(yo|hi|hey|hello|thanks|thank you|ok|okay|cool|nice)\b[\s!.]*$/i.test(text.trim());
   const wantsSomething = /^(do|make|create|write|draft|build|plan|start|go|let'?s|i want|i need|we need)\b/i.test(text.trim()) || /\beverything\b/i.test(text);
   // (Not when the model judged the message isn't about a campaign: "write me a poem about cats".)
@@ -496,7 +525,13 @@ export async function handleMessage(c: Campaign, text: string, selectedAssetId?:
   // Nothing runs now but a confirmation: the reply must not claim it's done.
   if (gated.length && !actions.length) reply = "";
   if (reply) c.messages.push({ id: newId("m"), role: "assistant", text: reply, at: now(), card: steps.length ? { type: "steps", steps } : undefined });
-  if (saved.length) say(c, `Saved for future campaigns: ${saved.join("; ")}`, { type: "memory", saved });
+  if (remembered.added.length || remembered.replaced.length) {
+    const parts = [
+      remembered.added.length ? `Saved for future campaigns: ${remembered.added.join("; ")}` : "",
+      ...remembered.replaced.map((r) => `Updated a saved preference: "${r.from}" → "${r.to}"`),
+    ];
+    say(c, parts.filter(Boolean).join("\n"), { type: "memory", saved: remembered.added, replaced: remembered.replaced });
+  }
   for (const r of refusals) say(c, r);
   if (gated.length) say(c, confirmText(c, gated), { type: "confirm", actions: gated.map((x) => ({ tool: x.tool, args: x.args ?? {}, label: STEP_LABEL[x.tool](x.args ?? {}) })), status: "pending" });
   store.saveCampaign(c);
@@ -747,14 +782,12 @@ async function runTool(c: Campaign, tool: string, args: Record<string, unknown>,
       restoreCampaignVersion(c, Number(args.version));
       return `Version ${args.version}`;
     case "add_rule": {
-      if ((brand.ownerId ?? "local") !== (c.ownerId ?? "local")) throw new Error("Only the brand's owner can change its rules.");
       const ch = ["all", "linkedin", "x", "email", "blog", "landing"].includes(String(args.channel)) ? String(args.channel) : "all";
       recordOverride(brand, { op: "addRule", channel: ch as never, kind: "style", text: String(args.text ?? "") });
       store.saveBrand(brand);
       return `${ch}: ${clip(String(args.text ?? ""), 20)}`;
     }
     case "add_claim": {
-      if ((brand.ownerId ?? "local") !== (c.ownerId ?? "local")) throw new Error("Only the brand's owner can change its claims.");
       const status = args.status === "banned" ? "banned" : "approved";
       recordOverride(brand, { op: "addClaim", text: String(args.text ?? ""), status });
       store.saveBrand(brand);
@@ -904,7 +937,7 @@ async function writeAsset(c: Campaign, brand: Brand, asset: Asset) {
     temperature: creativityOf(c),
     ctx: { campaignId: c.id, brandId: brand.id, assetId: asset.id },
     maxTokens: OUTPUT_TOKENS[a.kind],
-    prefix: [brandPrefix(brand), memoryLane(brand, c.ownerId), campaignLane(c)],
+    prefix: [brandPrefix(brand), memoryLane(brand), campaignLane(c)],
     system: `${WRITER_SYSTEM}\nJSON shape: ${SHAPES[a.kind]}`,
     user: [
       assetSpec(a),
@@ -970,7 +1003,7 @@ async function rewrite(c: Campaign, brand: Brand, asset: Asset, content: AssetCo
     ctx: { campaignId: c.id, brandId: brand.id, assetId: asset.id },
     maxTokens: OUTPUT_TOKENS[a.kind],
     system: `${WRITER_SYSTEM}\nYou are revising an existing asset. Apply the instruction; keep everything the instruction does not ask to change exactly as it is. JSON shape: ${SHAPES[a.kind]}`,
-    prefix: [brandPrefix(brand), memoryLane(brand, c.ownerId), campaignLane(c)],
+    prefix: [brandPrefix(brand), memoryLane(brand), campaignLane(c)],
     user: [assetSpec(a), channelReminder(brand, a.platform), `## CURRENT ASSET\n${JSON.stringify(content)}`, `## INSTRUCTION\n${instruction}`].filter(Boolean).join("\n\n"),
   });
 }
@@ -1014,7 +1047,7 @@ async function repair(c: Campaign, brand: Brand, asset: Asset, content: AssetCon
       temperature: 0.2,
       ctx: { campaignId: c.id, brandId: brand.id, assetId: asset.id },
       maxTokens: 900,
-      prefix: [brandPrefix(brand), memoryLane(brand, c.ownerId), campaignLane(c)],
+      prefix: [brandPrefix(brand), memoryLane(brand), campaignLane(c)],
       system:
         "You fix brand-rule problems in a finished asset with the smallest possible edits. For each problem return an edit: " +
         "find = an exact substring copied from the asset (long enough to be unique), replace = the corrected text in the same voice. " +
@@ -1034,7 +1067,7 @@ async function repair(c: Campaign, brand: Brand, asset: Asset, content: AssetCon
  */
 async function lint(c: Campaign, brand: Brand, asset: Asset, content: AssetContent, judgeIfClean = false): Promise<Issue[]> {
   const a = asset.planned;
-  const sources = { strictness: c.settings?.strictness ?? "balanced", ownerId: c.ownerId, brief: c.brief, verified: c.research.filter((r) => r.verified).map((r) => r.fact).join("\n") };
+  const sources = { strictness: c.settings?.strictness ?? "balanced", brief: c.brief, verified: c.research.filter((r) => r.verified).map((r) => r.fact).join("\n") };
   const issues = lintDeterministic(brand, a, content, sources);
   if (judgeIfClean && blocking(issues).length) return issues;
   const text = assetText(content);
@@ -1051,7 +1084,7 @@ async function lint(c: Campaign, brand: Brand, asset: Asset, content: AssetConte
     prefix: [brandPrefix(brand)],
     user: [
       currentPlan(c).overrides?.length ? `## CONFIRMED OVERRIDES FOR THIS CAMPAIGN\n${currentPlan(c).overrides.map((o) => `- ${o.rule} → ${o.override}`).join("\n")}` : "",
-      exceptionsFor(brand, c.ownerId).length ? `## THE MARKETER HAS ACCEPTED THESE; DO NOT RAISE THEM\n${exceptionsFor(brand, c.ownerId).map((e) => `- ${e}`).join("\n")}` : "",
+      exceptionsFor(brand).length ? `## THE MARKETER HAS ACCEPTED THESE; DO NOT RAISE THEM\n${exceptionsFor(brand).map((e) => `- ${e}`).join("\n")}` : "",
       `## ASSET TO CHECK: ${a.label} (${a.platform}) for ${a.audience}\n${clip(text, 2200)}`,
     ].filter(Boolean).join("\n\n"),
   }).catch(() => null);
@@ -1138,11 +1171,17 @@ export async function editAsset(c: Campaign, asset: Asset, instruction: string) 
   const base = asset.revisions[asset.revisions.length - 1];
   if (!base) throw new Error("This asset has no content yet");
 
+  // The writer may keep the text as it was (the change would break a brand rule, or it's already
+  // there). That is not a new revision, and the chat must not say it was updated.
+  const same = (x: AssetContent) => JSON.stringify(x) === JSON.stringify(base.content);
+  const noChange = () => say(c, `${asset.planned.label} is unchanged: that edit can't be made within the brand rules, or it already reads that way.`);
   let content = await rewrite(c, brand, asset, base.content, instruction, "edit");
+  if (same(content)) return noChange();
   let issues = await lint(c, brand, asset, content, true);
   // An edit that breaks a brand rule gets the same small automatic fix as a first draft.
   if (blocking(issues).length) {
     content = await repair(c, brand, asset, content, blocking(issues));
+    if (same(content)) return noChange();
     issues = await lint(c, brand, asset, content);
   }
   pushRevision(asset, content, issues, "edit", instruction, undefined, brand);
@@ -1197,8 +1236,8 @@ export function dismissIssue(c: Campaign, assetId: string, index: number, always
   const issue = rev.issues[index];
   if (!issue) throw new Error("Unknown issue");
   issue.dismissed = { at: now(), always, note };
-  if (always && !store.memories(c.brandId, c.ownerId).some((m) => m.kind === "exception" && m.text === issueKey(issue))) {
-    store.addMemory({ id: newId("mem"), ownerId: c.ownerId, brandId: c.brandId, kind: "exception", text: issueKey(issue), scope: asset.planned.platform, origin: `Accepted on ${asset.planned.label}${note ? `: ${note}` : ""}`, campaignId: c.id, active: true, createdAt: now() });
+  if (always && !store.memories(c.brandId).some((m) => m.kind === "exception" && m.text === issueKey(issue))) {
+    store.addMemory({ id: newId("mem"), brandId: c.brandId, kind: "exception", text: issueKey(issue), scope: asset.planned.platform, origin: `Accepted on ${asset.planned.label}${note ? `: ${note}` : ""}`, campaignId: c.id, active: true, createdAt: now() });
   }
   asset.status = statusFor(rev.issues);
 }
@@ -1255,7 +1294,7 @@ export async function alternatives(c: Campaign, assetId: string): Promise<{ fiel
     temperature: Math.max(0.9, creativityOf(c)), // options are only useful if they differ
     ctx: { campaignId: c.id, brandId: brand.id, assetId },
     maxTokens: 700,
-    prefix: [brandPrefix(brand), memoryLane(brand, c.ownerId), campaignLane(c)],
+    prefix: [brandPrefix(brand), memoryLane(brand), campaignLane(c)],
     system:
       `Write 3 alternative ${field === "hook" ? "opening lines (the hook a reader sees before 'see more')" : field === "subject" ? "email subject lines" : "headlines"} for this asset. ` +
       "Each takes a different angle (e.g. the reader's situation, a proof point, a plain statement of the outcome) and follows every brand and channel rule, including character limits. No clickbait, no questions unless the brand allows them. " +

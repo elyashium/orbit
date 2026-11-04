@@ -311,8 +311,8 @@ export async function evidenceLane(brand: Brand, query: string, k = 6, budget = 
  * The marketer's saved preferences and writing samples. Exceptions (checks they've said not to
  * raise) are for the checker, not the writer, so they're left out here.
  */
-export function memoryLane(brand: Brand, ownerId?: string): string {
-  const mems = store.memories(brand.id, ownerId).filter((m) => m.active);
+export function memoryLane(brand: Brand): string {
+  const mems = store.memories(brand.id).filter((m) => m.active);
   const prefs = mems.filter((m) => !m.kind || m.kind === "preference");
   const samples = mems.filter((m) => m.kind === "sample");
   return [
@@ -324,8 +324,8 @@ export function memoryLane(brand: Brand, ownerId?: string): string {
 }
 
 /** Checks the marketer has said not to raise again for this brand. */
-export function exceptionsFor(brand: Brand, ownerId?: string): string[] {
-  return store.memories(brand.id, ownerId).filter((m) => m.active && m.kind === "exception").map((m) => m.text.toLowerCase());
+export function exceptionsFor(brand: Brand): string[] {
+  return store.memories(brand.id).filter((m) => m.active && m.kind === "exception").map((m) => m.text.toLowerCase());
 }
 
 /**
@@ -403,7 +403,7 @@ function brandDomains(brand: Brand): Set<string> {
 }
 
 /** `sources`: brief (figures it states are warnings) and verified research (allowed). Omit to skip the figure check. */
-export function lintDeterministic(brand: Brand, asset: PlannedAsset, c: AssetContent, sources?: { brief: string; verified: string; ownerId?: string; strictness?: "relaxed" | "balanced" | "strict" }): Issue[] {
+export function lintDeterministic(brand: Brand, asset: PlannedAsset, c: AssetContent, sources?: { brief: string; verified: string; strictness?: "relaxed" | "balanced" | "strict" }): Issue[] {
   const strictness = sources?.strictness ?? "balanced";
   // How far over a word limit still counts as "a note" rather than a failure.
   const tolerance = strictness === "strict" ? 0 : strictness === "relaxed" ? 0.1 : 0.05;
@@ -505,7 +505,7 @@ export function lintDeterministic(brand: Brand, asset: PlannedAsset, c: AssetCon
   if (dashes > Math.max(3, words(all) / 60)) issues.push({ severity: "warning", rule: "Sounds generic", message: `${dashes} em dashes; heavy em-dash use reads as machine-written.` });
 
   // Checks the marketer said not to raise for this brand.
-  const exceptions = exceptionsFor(brand, sources?.ownerId);
+  const exceptions = exceptionsFor(brand);
   const kept = issues.filter((i) => !exceptions.some((e) => `${i.rule} ${i.message}`.toLowerCase().includes(e)));
 
   // De-duplicate identical messages.

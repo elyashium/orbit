@@ -106,18 +106,10 @@ body { background: var(--paper); color: var(--ink); }
 .avatar-btn { width: 36px; height: 36px; border-radius: 50%; border: 1px solid var(--ink); color: var(--ink); font-weight: 600; background: var(--pink); transition: transform .2s var(--ease); }
 .avatar-btn:hover { transform: rotate(-8deg) scale(1.05); }
 
-/* ---------- Sign in ---------- */
-.auth-card { width: min(480px, 100%); align-items: center; text-align: center; }
-.auth-form { display: flex; flex-direction: column; gap: 10px; width: 100%; }
-.auth-form input { border-radius: 12px; padding: 12px 14px; font-size: 15px; border: 1px solid var(--line); background: #fff; }
-.auth-form input:focus { outline: 0; border-color: var(--ink); box-shadow: 3px 3px 0 var(--pink); }
+/* ---------- Primary button ---------- */
 .btn-orbit { border: 0; border-radius: 12px; padding: 12px 18px; font-size: 15px; font-weight: 500; color: #fff; background: var(--ink); transition: background .2s, transform .2s var(--ease); }
 .btn-orbit:hover:not(:disabled) { background: var(--orange); transform: translateY(-1px); }
 .btn-orbit:disabled { background: #cfc9c0; }
-.auth-alt { display: flex; justify-content: center; gap: 8px; font-size: 13px; flex-wrap: wrap; }
-.auth-note { padding: 10px 12px; border-radius: 10px; font-size: 13px; width: 100%; box-sizing: border-box; }
-.auth-note.error { background: #fdecea; color: var(--bad); } .auth-note.info { background: var(--pink-soft); }
-.auth-switch { font-size: 14px; color: var(--mute); }
 
 /* ---------- Brand setup ---------- */
 .drawer-backdrop.center { display: grid; place-items: center; background: rgba(26, 26, 26, .35); }

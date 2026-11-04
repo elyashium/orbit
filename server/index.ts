@@ -13,10 +13,9 @@ import { config, PRICES } from "./config.js";
 import { resetIndex } from "./context.js";
 import { injectionSignals, neutralize } from "./guard.js";
 import { initStore, newId, store } from "./store.js";
-import { authEnabled, LOCAL_USER, requireUser, userOf } from "./auth.js";
-import { drain } from "./persist.js";
 import { brandHealth, overridesOf, recordOverride, type OverrideOp } from "./overrides.js";
 import { sttEnabled, transcribe } from "./speech.js";
+import { rememberPreferences } from "./memory.js";
 import { subscribe } from "./live.js";
 import { htmlToMarkdown } from "./convert.js";
 import type { Brand, Campaign, Trace } from "../shared/types.js";
@@ -25,10 +24,10 @@ const app = express();
 app.use(express.json({ limit: "30mb" }));
 app.disable("x-powered-by");
 
-// Only this app's own pages may call the API: localhost, plus any origins configured for a deployment.
+// Only this app's own pages may call the API (it runs on this machine, for one person).
 app.use((req, res, next) => {
   const origin = req.headers.origin;
-  const allowed = !origin || /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin) || config.appOrigins.includes(origin);
+  const allowed = !origin || /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin);
   if (!allowed) return res.status(403).json({ error: "Forbidden origin" });
   next();
 });
@@ -62,27 +61,18 @@ function titleOf(brief: string): string {
 }
 
 const notFound = (what: string) => Object.assign(new Error(`${what} not found`), { status: 404 });
-const ownerOf = (x: { ownerId?: string }) => x.ownerId ?? LOCAL_USER;
-
-/** A campaign the signed-in user owns (anything else looks like it doesn't exist). */
-function mustCampaign(res: Response, id: string) {
+function mustCampaign(id: string) {
   const c = store.campaign(id);
-  if (!c || ownerOf(c) !== userOf(res)) throw notFound("Campaign");
+  if (!c) throw notFound("Campaign");
   return c;
 }
-/** A brand the user owns; with readOnly, also the shared demo brand. */
-function mustBrand(res: Response, id: string, readOnly = false) {
+function mustBrand(id: string) {
   const b = store.brand(id);
   if (!b) throw notFound("Brand");
-  if (ownerOf(b) === userOf(res)) return b;
-  if (readOnly && b.id === config.demoBrandId) return b;
-  throw notFound("Brand");
+  return b;
 }
 /** History docs are campaigns or brands; check whichever it is. */
-function mustDoc(res: Response, docId: string) {
-  if (store.campaign(docId)) return mustCampaign(res, docId);
-  return mustBrand(res, docId, true);
-}
+const mustDoc = (docId: string) => (store.campaign(docId) ? mustCampaign(docId) : mustBrand(docId));
 
 // ---------------- status ----------------
 app.get("/api/status", (_req, res) => {
@@ -93,28 +83,21 @@ app.get("/api/status", (_req, res) => {
     research: !!config.firecrawlKey,
     stt: sttEnabled(),
     temperatureIgnoredBy: temperatureIgnoredBy(),
-    defaultBrandPath: !authEnabled() && existsSync("candidate") ? path.resolve("candidate") : "",
-    auth: authEnabled() ? { mode: "supabase", url: config.supabase.url, anonKey: config.supabase.anonKey } : { mode: "local" },
+    defaultBrandPath: existsSync("candidate") ? path.resolve("candidate") : "",
   });
 });
 
 app.get("/api/health", (_req, res) => res.json({ ok: true }));
 
-// Every route below needs a signed-in user (or the local user when accounts are off).
-app.use("/api", requireUser);
-
-app.get("/api/me", (_req, res) => res.json({ id: userOf(res), email: res.locals.email ?? null, accounts: authEnabled() }));
-
 // ---------------- brands ----------------
-app.get("/api/brands", (_req, res) => res.json(store.brands(userOf(res)).map(({ kernel, images, docs, ...b }) => ({ ...b, docCount: docs.length }))));
+app.get("/api/brands", (_req, res) => res.json(store.brands().map(({ kernel, images, docs, ...b }) => ({ ...b, docCount: docs.length }))));
 
-/** Import a folder on this machine (local mode only; hosted users upload instead). */
+/** Import a folder on this machine. */
 app.post("/api/brands", wrap((req, res) => {
-  if (authEnabled()) return res.status(400).json({ error: "Upload your brand folder instead." });
   const root = path.resolve(String(req.body?.path ?? ""));
   if (!existsSync(root)) return res.status(400).json({ error: `Folder not found: ${root}` });
   const existing = store.brands().find((b) => b.root === root);
-  const brand: Brand = existing ?? { id: newId("brand"), ownerId: userOf(res), source: "folder", name: path.basename(root), root, status: "importing", progress: "Starting…", docs: [], images: [], createdAt: new Date().toISOString() };
+  const brand: Brand = existing ?? { id: newId("brand"), source: "folder", name: path.basename(root), root, status: "importing", progress: "Starting…", docs: [], images: [], createdAt: new Date().toISOString() };
   if (!brand.kernel) brand.status = "importing"; // an existing brand stays usable while it updates
   brand.error = undefined;
   store.saveBrand(brand);
@@ -125,14 +108,12 @@ app.post("/api/brands", wrap((req, res) => {
 
 /** What changed in the folder since the last compile (file hashes only, no model calls). */
 app.get("/api/brands/:id/changes", wrap((req, res) => {
-  const b = mustBrand(res, req.params.id, true);
-  if (ownerOf(b) !== userOf(res)) return res.json({ added: [], changed: [], removed: [], governance: false, estimateTokens: 0 });
-  res.json(pendingChanges(b));
+  res.json(pendingChanges(mustBrand(req.params.id)));
 }));
 
 /** Apply folder changes. Unchanged documents, sections and images come from cache. */
 app.post("/api/brands/:id/update", wrap((req, res) => {
-  const b = mustBrand(res, req.params.id);
+  const b = mustBrand(req.params.id);
   if (b.updating || b.status === "compiling") return res.status(409).json({ error: "An update is already running." });
   // Swapping the kernel mid-generation would mix two rule sets within one campaign.
   const writing = store.campaigns(b.id).find((c) => c.state === "generating");
@@ -142,21 +123,21 @@ app.post("/api/brands/:id/update", wrap((req, res) => {
   res.json({ ...b, updating: true });
 }));
 
-app.get("/api/brands/:id", wrap((req, res) => res.json(mustBrand(res, req.params.id, true))));
+app.get("/api/brands/:id", wrap((req, res) => res.json(mustBrand(req.params.id))));
 
 app.get("/api/brands/:id/briefs", wrap((req, res) => {
-  const b = mustBrand(res, req.params.id, true);
+  const b = mustBrand(req.params.id);
   res.json(existsSync(b.root) ? sampleBriefs(b.root) : []);
 }));
 
-// ---- hosted upload: create an empty brand, send its files in batches, then compile.
+// ---- browser upload: create an empty brand, send its files in batches, then compile.
 const uploadsRoot = path.resolve(config.dataDir, "uploads");
 app.post("/api/brands/upload", wrap((req, res) => {
   const name = String(req.body?.name ?? "").trim().slice(0, 80) || "My brand";
   const id = newId("brand");
-  const root = path.join(uploadsRoot, userOf(res).replace(/[^\w-]/g, "_"), id);
+  const root = path.join(uploadsRoot, id);
   mkdirSync(root, { recursive: true });
-  const brand: Brand = { id, ownerId: userOf(res), source: "upload", name, root, status: "importing", progress: "Waiting for files…", docs: [], images: [], createdAt: new Date().toISOString() };
+  const brand: Brand = { id, source: "upload", name, root, status: "importing", progress: "Waiting for files…", docs: [], images: [], createdAt: new Date().toISOString() };
   store.saveBrand(brand);
   res.json(brand);
 }));
@@ -164,7 +145,7 @@ app.post("/api/brands/upload", wrap((req, res) => {
 const TEXT_OR_DATA = /\.(md|markdown|mdx|txt|json|csv|pdf|docx|html?)$/i;
 const IMAGE = /\.(jpe?g|png|webp|gif|svg)$/i;
 app.post("/api/brands/:id/files", wrap((req, res) => {
-  const b = mustBrand(res, req.params.id);
+  const b = mustBrand(req.params.id);
   if (b.source !== "upload") return res.status(400).json({ error: "This brand reads from a folder on disk." });
   const files: { path: string; data: string }[] = Array.isArray(req.body?.files) ? req.body.files : [];
   let saved = 0;
@@ -185,7 +166,7 @@ app.post("/api/brands/:id/files", wrap((req, res) => {
 }));
 
 app.post("/api/brands/:id/compile", wrap((req, res) => {
-  const b = mustBrand(res, req.params.id);
+  const b = mustBrand(req.params.id);
   if (b.updating || b.status === "compiling") return res.status(409).json({ error: "Already reading this brand." });
   resetIndex(b.id);
   void compileBrand(b);
@@ -193,11 +174,11 @@ app.post("/api/brands/:id/compile", wrap((req, res) => {
 }));
 
 app.delete("/api/brands/:id", wrap((req, res) => {
-  const b = mustBrand(res, req.params.id);
+  const b = mustBrand(req.params.id);
   if (store.campaigns(b.id).some((c) => c.state === "generating")) return res.status(409).json({ error: "A campaign for this brand is still being written." });
   b.status = "error";
   b.error = "Deleted";
-  store.saveBrand({ ...b, ownerId: `deleted:${ownerOf(b)}` }); // soft delete: hidden from the owner, recoverable by an admin
+  store.saveBrand({ ...b, deleted: true }); // soft delete: hidden, but files and history stay on disk
   res.json({ ok: true });
 }));
 
@@ -207,7 +188,7 @@ app.post("/api/stt", wrap(async (req, res) => {
   const audio = Buffer.from(String(req.body?.audio ?? ""), "base64");
   if (!audio.length) return res.status(400).json({ error: "No audio received." });
   const brand = req.body?.brandId ? store.brand(String(req.body.brandId)) : null;
-  res.json(await transcribe(audio, String(req.body?.mime ?? "audio/webm"), brand && (ownerOf(brand) === userOf(res) || brand.id === config.demoBrandId) ? brand : null));
+  res.json(await transcribe(audio, String(req.body?.mime ?? "audio/webm"), brand));
 }));
 
 /** A brief attached in chat (PDF, Word, HTML, Markdown, text) turned into text the agent can read. Instructions aimed at the AI are removed and reported. */
@@ -239,23 +220,23 @@ function docFile(b: Brand, rel: string) {
   const file = path.resolve(b.root, clean);
   return clean && file.startsWith(path.resolve(b.root) + path.sep) ? { clean, file } : null;
 }
-const canEditFiles = (b: Brand, res: Response) => b.source === "upload" && ownerOf(b) === userOf(res);
+const canEditFiles = (b: Brand) => b.source === "upload";
 
 app.get("/api/brands/:id/kit", wrap((req, res) => {
-  const b = mustBrand(res, req.params.id, true);
+  const b = mustBrand(req.params.id);
   const o = overridesOf(b);
   res.json({
     health: brandHealth(b),
     overrides: o,
-    canEditFiles: canEditFiles(b, res),
-    canEdit: ownerOf(b) === userOf(res),
+    canEditFiles: canEditFiles(b),
+    canEdit: true,
     docs: b.docs.map((d) => ({ ...d, excluded: o.excludedDocs.includes(d.path), tierSetByYou: !!o.docTiers[d.path] })),
   });
 }));
 
 /** One document: its text, and exactly what Orbit took from it. */
 app.get("/api/brands/:id/doc", wrap((req, res) => {
-  const b = mustBrand(res, req.params.id, true);
+  const b = mustBrand(req.params.id);
   const f = docFile(b, String(req.query.path ?? ""));
   if (!f || !existsSync(f.file)) return res.status(404).json({ error: "Document not found" });
   const d = b.docs.find((x) => x.path === f.clean);
@@ -272,8 +253,8 @@ app.get("/api/brands/:id/doc", wrap((req, res) => {
 
 /** Edit or add a document (uploaded brands). The change shows up as an update to apply. */
 app.put("/api/brands/:id/doc", wrap((req, res) => {
-  const b = mustBrand(res, req.params.id);
-  if (!canEditFiles(b, res)) return res.status(400).json({ error: "This brand reads from a folder on your machine. Edit the file there; Orbit will notice the change." });
+  const b = mustBrand(req.params.id);
+  if (!canEditFiles(b)) return res.status(400).json({ error: "This brand reads from a folder on your machine. Edit the file there; Orbit will notice the change." });
   const f = docFile(b, String(req.body?.path ?? ""));
   if (!f || !/\.(md|markdown|txt)$/i.test(f.clean)) return res.status(400).json({ error: "Documents must be .md or .txt files inside the brand." });
   mkdirSync(path.dirname(f.file), { recursive: true });
@@ -282,8 +263,8 @@ app.put("/api/brands/:id/doc", wrap((req, res) => {
 }));
 
 app.delete("/api/brands/:id/doc", wrap((req, res) => {
-  const b = mustBrand(res, req.params.id);
-  if (!canEditFiles(b, res)) return res.status(400).json({ error: "This brand reads from a folder on your machine." });
+  const b = mustBrand(req.params.id);
+  if (!canEditFiles(b)) return res.status(400).json({ error: "This brand reads from a folder on your machine." });
   const f = docFile(b, String(req.query.path ?? ""));
   if (!f || !existsSync(f.file)) return res.status(404).json({ error: "Document not found" });
   rmSync(f.file);
@@ -292,7 +273,7 @@ app.delete("/api/brands/:id/doc", wrap((req, res) => {
 
 /** One correction (rule, claim, image, brief, a document's authority). Authority changes re-read the brand. */
 app.post("/api/brands/:id/edit", wrap((req, res) => {
-  const b = mustBrand(res, req.params.id);
+  const b = mustBrand(req.params.id);
   if (!b.kernel) return res.status(400).json({ error: "Wait until Orbit has read this brand." });
   const needsRecompile = recordOverride(b, req.body as OverrideOp);
   store.saveBrand(b);
@@ -304,7 +285,7 @@ app.post("/api/brands/:id/edit", wrap((req, res) => {
 }));
 
 app.get("/api/brands/:id/images/:file", wrap((req, res) => {
-  const b = mustBrand(res, req.params.id, true);
+  const b = mustBrand(req.params.id);
   if (!b?.imagesDir) return res.status(404).end();
   const file = path.resolve(b.imagesDir, path.basename(req.params.file));
   if (!file.startsWith(path.resolve(b.imagesDir)) || !existsSync(file)) return res.status(404).end();
@@ -312,41 +293,42 @@ app.get("/api/brands/:id/images/:file", wrap((req, res) => {
 }));
 
 // ---------------- memory ----------------
-app.get("/api/brands/:id/memories", wrap((req, res) => res.json(store.memories(mustBrand(res, req.params.id, true).id, userOf(res)))));
+app.get("/api/brands/:id/memories", wrap((req, res) => res.json(store.memories(mustBrand(req.params.id).id))));
 
 /** Add a memory by hand: a preference, or a writing sample the marketer likes. */
 app.post("/api/brands/:id/memories", wrap((req, res) => {
   const text = String(req.body?.text ?? "").trim();
   const kind = (["preference", "sample", "exception"] as const).find((k) => k === req.body?.kind) ?? "preference";
   if (!text) return res.status(400).json({ error: "Empty memory" });
-  const m = { id: newId("mem"), ownerId: userOf(res), brandId: mustBrand(res, req.params.id, true).id, text, kind, scope: String(req.body?.scope ?? "all"), origin: "Added in the memory panel", campaignId: "", active: true, createdAt: new Date().toISOString() };
+  const m = { id: newId("mem"), brandId: mustBrand(req.params.id).id, text, kind, scope: String(req.body?.scope ?? "all"), origin: "Added in the memory panel", campaignId: "", active: true, createdAt: new Date().toISOString() };
   store.addMemory(m);
   res.json(m);
 }));
-const mustMemory = (res: Response, id: string) => {
+const mustMemory = (id: string) => {
   const m = store.memory(id);
-  if (!m || ownerOf(m) !== userOf(res)) throw notFound("Memory");
+  if (!m) throw notFound("Memory");
   return m;
 };
 app.patch("/api/memories/:id", wrap((req, res) => {
-  const m = mustMemory(res, req.params.id);
+  const m = mustMemory(req.params.id);
   if (typeof req.body.text === "string") m.text = req.body.text.slice(0, 4000);
   if (typeof req.body.active === "boolean") m.active = req.body.active;
+  if (m.active) m.replacedBy = undefined; // switched back on by hand: it's current again
   store.saveMemory(m);
   res.json(m);
 }));
 app.delete("/api/memories/:id", wrap((req, res) => {
-  store.deleteMemory(mustMemory(res, req.params.id).id);
+  store.deleteMemory(mustMemory(req.params.id).id);
   res.json({ ok: true });
 }));
 
 // ---------------- campaigns ----------------
 app.get("/api/campaigns", (req, res) =>
-  res.json(store.campaigns(req.query.brandId as string | undefined, userOf(res)).map((c) => ({ id: c.id, title: c.title, state: c.state, createdAt: c.createdAt }))),
+  res.json(store.campaigns(req.query.brandId as string | undefined).map((c) => ({ id: c.id, title: c.title, state: c.state, createdAt: c.createdAt }))),
 );
 
 app.post("/api/campaigns", wrap((req, res) => {
-  const brand = mustBrand(res, String(req.body.brandId), true);
+  const brand = mustBrand(String(req.body.brandId));
   if (!brand.kernel) return res.status(400).json({ error: "Add a brand and let Orbit read it first." });
   const st = req.body?.settings ?? {};
   const creativity = Number(st.creativity);
@@ -363,7 +345,6 @@ app.post("/api/campaigns", wrap((req, res) => {
   if (!brief) return res.status(400).json({ error: "Brief is empty" });
   const c: Campaign = {
     id: newId("cmp"),
-    ownerId: userOf(res),
     settings,
     brandId: brand.id,
     title: titleOf(brief),
@@ -383,11 +364,11 @@ app.post("/api/campaigns", wrap((req, res) => {
   res.json(c);
 }));
 
-app.get("/api/campaigns/:id", wrap((req, res) => res.json(mustCampaign(res, req.params.id))));
+app.get("/api/campaigns/:id", wrap((req, res) => res.json(mustCampaign(req.params.id))));
 
 /** Live updates for one campaign (Server-Sent Events): streamed text, tool steps, "changed" pings. */
 app.get("/api/campaigns/:id/events", wrap((req, res) => {
-  const c = mustCampaign(res, req.params.id);
+  const c = mustCampaign(req.params.id);
   res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache, no-transform", Connection: "keep-alive", "X-Accel-Buffering": "no" });
   res.write(": connected\n\n");
   const off = subscribe(c.id, (e) => res.write(`data: ${JSON.stringify(e)}\n\n`));
@@ -397,7 +378,7 @@ app.get("/api/campaigns/:id/events", wrap((req, res) => {
 
 /** Rename a campaign. */
 app.patch("/api/campaigns/:id", wrap((req, res) => {
-  const c = mustCampaign(res, req.params.id);
+  const c = mustCampaign(req.params.id);
   const title = String(req.body?.title ?? "").trim().slice(0, 120);
   if (!title) return res.status(400).json({ error: "Give the campaign a name." });
   c.title = title;
@@ -407,7 +388,7 @@ app.patch("/api/campaigns/:id", wrap((req, res) => {
 
 /** Replace the brief (edited or uploaded on the Brief card); with replan, plan again from it. */
 app.put("/api/campaigns/:id/brief", wrap((req, res) => {
-  const c = mustCampaign(res, req.params.id);
+  const c = mustCampaign(req.params.id);
   if (c.busy || c.state === "generating") return res.status(409).json({ error: "Wait until the agent finishes." });
   const brief = String(req.body?.brief ?? "").trim().slice(0, 60_000);
   if (!brief) return res.status(400).json({ error: "The brief is empty." });
@@ -423,30 +404,32 @@ app.put("/api/campaigns/:id/brief", wrap((req, res) => {
 
 /** Delete a campaign (its traces stay in the log, so costs remain auditable). */
 app.delete("/api/campaigns/:id", wrap((req, res) => {
-  const c = mustCampaign(res, req.params.id);
+  const c = mustCampaign(req.params.id);
   if (c.busy || c.state === "generating") return res.status(409).json({ error: "Wait until the agent finishes before deleting." });
   store.deleteCampaign(c.id);
   res.json({ ok: true });
 }));
 
 app.post("/api/campaigns/:id/messages", wrap((req, res) => {
-  const c = mustCampaign(res, req.params.id);
+  const c = mustCampaign(req.params.id);
   if (c.busy) return res.status(409).json({ error: "The agent is still working; wait for it to finish." });
   const text = String(req.body.text ?? "").trim();
   if (!text) return res.status(400).json({ error: "Empty message" });
   if (text.length > 60_000) return res.status(413).json({ error: "That message is too long (over 60,000 characters). Attach it as a file on the Brief card instead." });
-  // Answers the marketer ticked "remember" on become preferences right away (explicit, not inferred).
-  for (const r of (Array.isArray(req.body.remember) ? req.body.remember : []).map(String).filter(Boolean))
-    if (!store.memories(c.brandId, c.ownerId).some((m) => m.text.toLowerCase() === r.toLowerCase()))
-      store.addMemory({ id: newId("mem"), ownerId: c.ownerId, brandId: c.brandId, kind: "preference", text: r, scope: "all", origin: "Answer to a planning question", campaignId: c.id, active: true, createdAt: new Date().toISOString() });
-  runInBackground(c, "Thinking…", () => handleMessage(c, text, req.body.selectedAssetId));
+  // Answers the marketer ticked "remember" on become preferences first (explicit, not inferred),
+  // so the planner already sees them.
+  const remember = (Array.isArray(req.body.remember) ? req.body.remember : []).map(String).filter(Boolean);
+  runInBackground(c, "Thinking…", async () => {
+    if (remember.length) await rememberPreferences(c.brandId, remember, { origin: "Answer to a planning question", campaignId: c.id });
+    await handleMessage(c, text, req.body.selectedAssetId);
+  });
   res.json(c);
 }));
 
-app.get("/api/campaigns/:id/estimate", wrap((req, res) => res.json(estimatePlan(mustCampaign(res, req.params.id)))));
+app.get("/api/campaigns/:id/estimate", wrap((req, res) => res.json(estimatePlan(mustCampaign(req.params.id)))));
 
 app.post("/api/campaigns/:id/style", wrap((req, res) => {
-  const c = mustCampaign(res, req.params.id);
+  const c = mustCampaign(req.params.id);
   if (c.busy) return res.status(409).json({ error: "The agent is still working." });
   const st = req.body?.style ?? {};
   const creativity = Number.isFinite(Number(st.creativity)) ? Math.min(1.2, Math.max(0, Number(st.creativity))) : undefined;
@@ -456,21 +439,21 @@ app.post("/api/campaigns/:id/style", wrap((req, res) => {
 }));
 
 app.post("/api/campaigns/:id/restyle", wrap((req, res) => {
-  const c = mustCampaign(res, req.params.id);
+  const c = mustCampaign(req.params.id);
   if (c.busy) return res.status(409).json({ error: "The agent is still working." });
   runInBackground(c, "Restyling assets…", () => restyleAll(c));
   res.json(c);
 }));
 
 app.post("/api/campaigns/:id/assets/:assetId/issues/:index/dismiss", wrap((req, res) => {
-  const c = mustCampaign(res, req.params.id);
+  const c = mustCampaign(req.params.id);
   dismissIssue(c, req.params.assetId, Number(req.params.index), !!req.body?.always, req.body?.note ? String(req.body.note) : undefined);
   store.saveCampaign(c);
   res.json(c);
 }));
 
 app.post("/api/campaigns/:id/assets/:assetId/issues/:index/restore", wrap((req, res) => {
-  const c = mustCampaign(res, req.params.id);
+  const c = mustCampaign(req.params.id);
   restoreIssue(c, req.params.assetId, Number(req.params.index));
   store.saveCampaign(c);
   res.json(c);
@@ -478,33 +461,33 @@ app.post("/api/campaigns/:id/assets/:assetId/issues/:index/restore", wrap((req, 
 
 /** Sign an asset off for publishing (or take the sign-off back). */
 app.post("/api/campaigns/:id/assets/:assetId/signoff", wrap((req, res) => {
-  const c = mustCampaign(res, req.params.id);
+  const c = mustCampaign(req.params.id);
   if (c.busy) return res.status(409).json({ error: "The agent is still working." });
   signOff(c, req.params.assetId, req.body?.on !== false);
   res.json(c);
 }));
 
 app.post("/api/campaigns/:id/assets/:assetId/fix", wrap((req, res) => {
-  const c = mustCampaign(res, req.params.id);
+  const c = mustCampaign(req.params.id);
   if (c.busy) return res.status(409).json({ error: "The agent is still working." });
   runInBackground(c, "Fixing the flagged issues…", () => fixAsset(c, req.params.assetId, !!req.body?.includeNotes));
   res.json(c);
 }));
 
 app.post("/api/campaigns/:id/assets/:assetId/recheck", wrap((req, res) => {
-  const c = mustCampaign(res, req.params.id);
+  const c = mustCampaign(req.params.id);
   if (c.busy) return res.status(409).json({ error: "The agent is still working." });
   runInBackground(c, "Re-checking against the current brand rules…", () => recheckAsset(c, req.params.assetId));
   res.json(c);
 }));
 
 app.post("/api/campaigns/:id/assets/:assetId/alternatives", wrap(async (req, res) => {
-  const c = mustCampaign(res, req.params.id);
+  const c = mustCampaign(req.params.id);
   res.json(await alternatives(c, req.params.assetId));
 }));
 
 app.post("/api/campaigns/:id/assets/:assetId/apply", wrap((req, res) => {
-  const c = mustCampaign(res, req.params.id);
+  const c = mustCampaign(req.params.id);
   if (c.busy) return res.status(409).json({ error: "The agent is still working." });
   const text = String(req.body?.text ?? "").trim();
   if (!text) return res.status(400).json({ error: "Nothing to apply" });
@@ -513,21 +496,21 @@ app.post("/api/campaigns/:id/assets/:assetId/apply", wrap((req, res) => {
 }));
 
 app.post("/api/campaigns/:id/approve", wrap(async (req, res) => {
-  const c = mustCampaign(res, req.params.id);
+  const c = mustCampaign(req.params.id);
   if (c.busy) return res.status(409).json({ error: "The agent is still working." });
   await approve(c, Number(req.body.revision));
   res.json(c);
 }));
 
 app.post("/api/campaigns/:id/assets/:assetId/undo", wrap((req, res) => {
-  const c = mustCampaign(res, req.params.id);
+  const c = mustCampaign(req.params.id);
   undoAsset(c, req.params.assetId);
   store.saveCampaign(c);
   res.json(c);
 }));
 
 app.post("/api/campaigns/:id/assets/:assetId/retry", wrap((req, res) => {
-  const c = mustCampaign(res, req.params.id);
+  const c = mustCampaign(req.params.id);
   runInBackground(c, "Rewriting asset…", () => retryAsset(c, req.params.assetId));
   res.json(c);
 }));
@@ -535,16 +518,16 @@ app.post("/api/campaigns/:id/assets/:assetId/retry", wrap((req, res) => {
 // ---------------- version history ----------------
 /** Versions of a campaign workspace or brand kernel, with storage stats. */
 app.get("/api/history/:docId", wrap((req, res) => {
-  mustDoc(res, req.params.docId);
+  mustDoc(req.params.docId);
   const log = history(req.params.docId);
   res.json({ head: log.head, versions: log.list().reverse(), stats: log.stats() });
 }));
 
 /** Rebuild one version (cheapest route from a keyframe or a cached version), verified by hash. */
-app.get("/api/history/:docId/:v", wrap((req, res) => (mustDoc(res, req.params.docId), res.json(history(req.params.docId).materialize(Number(req.params.v))))));
+app.get("/api/history/:docId/:v", wrap((req, res) => (mustDoc(req.params.docId), res.json(history(req.params.docId).materialize(Number(req.params.v))))));
 
 app.post("/api/campaigns/:id/restore", wrap((req, res) => {
-  const c = mustCampaign(res, req.params.id);
+  const c = mustCampaign(req.params.id);
   if (c.busy || c.state === "generating") return res.status(409).json({ error: "Wait until the agent finishes." });
   restoreCampaignVersion(c, Number(req.body?.v));
   store.saveCampaign(c);
@@ -552,7 +535,7 @@ app.post("/api/campaigns/:id/restore", wrap((req, res) => {
 }));
 
 app.post("/api/brands/:id/rollback", wrap((req, res) => {
-  const b = mustBrand(res, req.params.id);
+  const b = mustBrand(req.params.id);
   rollbackBrand(b, Number(req.body?.v));
   res.json(b);
 }));
@@ -560,28 +543,23 @@ app.post("/api/brands/:id/rollback", wrap((req, res) => {
 // ---------------- traces + costs ----------------
 const summarize = (t: Trace) => ({ id: t.id, at: t.at, task: t.task, model: t.model, ok: t.ok, error: t.error, ms: t.ms, usage: t.usage, costUsd: t.costUsd, attempt: t.attempt, assetId: t.assetId });
 
-/** Traces and costs are scoped to a campaign or brand the user can see. */
-function scopeOf(req: Request, res: Response) {
+/** Traces and costs are always scoped to one campaign or brand. */
+function scopeOf(req: Request) {
   const campaignId = req.query.campaignId as string | undefined;
   const brandId = req.query.brandId as string | undefined;
-  if (campaignId) mustCampaign(res, campaignId);
-  else if (brandId) mustBrand(res, brandId, true);
+  if (campaignId) mustCampaign(campaignId);
+  else if (brandId) mustBrand(brandId);
   else throw Object.assign(new Error("Pass a campaignId or brandId"), { status: 400 });
-  // On a shared demo brand, show only this user's campaigns' calls (plus the brand's own compile).
-  const mine = new Set(store.campaigns(undefined, userOf(res)).map((c) => c.id));
-  return (t: Trace) => !t.campaignId || mine.has(t.campaignId);
 }
 
 app.get("/api/traces", wrap((req, res) => {
-  const visible = scopeOf(req, res);
+  scopeOf(req);
   const traces = store.traces({ campaignId: req.query.campaignId as string, brandId: req.query.brandId as string });
-  res.json(traces.filter(visible).map(summarize).reverse());
+  res.json(traces.map(summarize).reverse());
 }));
 app.get("/api/traces/:id", wrap((req, res) => {
   const t = store.traces({}).find((x) => x.id === req.params.id);
   if (!t) return res.status(404).end();
-  if (t.campaignId) mustCampaign(res, t.campaignId);
-  else if (t.brandId) mustBrand(res, t.brandId, true);
   res.json(t);
 }));
 
@@ -590,8 +568,8 @@ app.get("/api/traces/:id", wrap((req, res) => {
  * premium on some models), and the dollars saved versus paying full input price for all of them.
  */
 app.get("/api/costs", wrap((req, res) => {
-  const visible = scopeOf(req, res);
-  const traces = store.traces({ campaignId: req.query.campaignId as string, brandId: req.query.brandId as string }).filter((t) => t.model !== "firecrawl" && visible(t));
+  scopeOf(req);
+  const traces = store.traces({ campaignId: req.query.campaignId as string, brandId: req.query.brandId as string }).filter((t) => t.model !== "firecrawl");
   type Row = { calls: number; input: number; cached: number; written: number; output: number; usd: number; savedUsd: number };
   const empty = (): Row => ({ calls: 0, input: 0, cached: 0, written: 0, output: 0, usd: 0, savedUsd: 0 });
   const byTask: Record<string, Row> = {};
@@ -625,7 +603,7 @@ if (existsSync("dist")) {
   app.get("*", (_req, res) => res.sendFile(path.resolve("dist/index.html")));
 }
 
-await initStore();
+initStore();
 // Baseline versions for anything created before version history existed.
 for (const b of store.brands()) if (b.kernel && !history(b.id).head) recordBrand(b, "Baseline");
 for (const c of store.campaigns()) recordCampaign(c);
@@ -644,12 +622,7 @@ for (const b of store.brands())
 process.on("unhandledRejection", (e) => console.error("Background task failed:", e));
 
 const server = app.listen(config.port, config.host, () => {
-  console.log(`Orbit API on http://${config.host}:${config.port} · accounts: ${authEnabled() ? "Supabase" : "off (single user, local)"}`);
+  console.log(`Orbit API on http://${config.host}:${config.port}`);
   if (!config.llm.apiKey) console.warn("No LLM_API_KEY set: add it to .env.local");
 });
-// Finish queued database writes before exiting.
-for (const sig of ["SIGINT", "SIGTERM"] as const)
-  process.on(sig, () => {
-    server.close();
-    void drain().finally(() => process.exit(0));
-  });
+for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => server.close(() => process.exit(0)));

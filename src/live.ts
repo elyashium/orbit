@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { accessToken } from "./session";
 
 /**
  * Live connection to one campaign (Server-Sent Events). Gives the text being generated right now
@@ -21,8 +20,7 @@ export function useLive(campaignId: string | undefined, onChanged: () => void): 
   useEffect(() => {
     if (!campaignId) return;
     setDeltas({});
-    const token = accessToken();
-    const es = new EventSource(`/api/campaigns/${campaignId}/events${token ? `?access_token=${token}` : ""}`);
+    const es = new EventSource(`/api/campaigns/${campaignId}/events`);
     let pending: number | undefined;
     // Refetch on (re)connect: anything saved before the connection opened would otherwise be missed.
     es.onopen = () => (setConnected(true), changed.current());

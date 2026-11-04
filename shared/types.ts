@@ -92,9 +92,9 @@ export interface ImageRec {
 
 export interface Brand {
   id: string;
-  /** User who owns it ("local" when running without accounts). */
-  ownerId?: string;
-  /** Uploaded (hosted) vs a folder on this machine. */
+  /** Soft-deleted: hidden everywhere, files and history kept. */
+  deleted?: boolean;
+  /** Uploaded through the browser vs a folder on this machine. */
   source?: "upload" | "folder";
   name: string;
   root: string;
@@ -273,7 +273,7 @@ export interface Message {
     | { type: "questions"; questions: Question[] }
     | { type: "plan"; revision: number }
     | { type: "edit"; assetId: string; fromRev: number; toRev: number; unchanged: number; proof: string }
-    | { type: "memory"; saved: string[] }
+    | { type: "memory"; saved: string[]; replaced?: { from: string; to: string }[] }
     | { type: "steps"; steps: AgentStep[] }
     | { type: "guidance"; items: { title: string; detail: string; nextStep: string }[]; sources: string[] }
     | { type: "sources"; items: { url: string; title: string; date?: string }[] }
@@ -325,7 +325,6 @@ export interface CampaignSettings {
 
 export interface Campaign {
   id: string;
-  ownerId?: string;
   settings?: CampaignSettings;
   brandId: string;
   title: string;
@@ -350,7 +349,6 @@ export interface Campaign {
 
 export interface Memory {
   id: string;
-  ownerId?: string;
   brandId: string;
   text: string;
   scope: string;
@@ -359,6 +357,8 @@ export interface Memory {
   origin: string; // the user message it came from
   campaignId: string;
   active: boolean;
+  /** Switched off because a newer preference changed it (id of the newer one). */
+  replacedBy?: string;
   createdAt: string;
 }
 

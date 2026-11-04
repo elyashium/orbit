@@ -1,34 +1,38 @@
 # What a campaign costs
 
-These are recorded development runs, not forecasts. The amounts come from `costUsd` in the local trace ledger, using the application's rate table. They have not been reconciled against a provider invoice. Model IDs and campaign IDs are retained in [the numeric snapshot](docs/cost-snapshot.json); prompts and private input material are intentionally not committed with it.
+These numbers come from real development runs, not estimates. Every model call writes a trace with its token counts and a `costUsd` worked out from the rate table in `server/config.ts`. I haven't checked them against a provider invoice. The raw numbers (campaign IDs, models, totals) are in [docs/cost-snapshot.json](docs/cost-snapshot.json). Prompts and brand material aren't included.
 
-## Three supplied briefs
+## The three supplied briefs
 
-| Run | Calls | Input tokens | Cached input | Output tokens | Token cache share | Requests with cache / eligible | Recorded USD | Unknown costs |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Brief 1 | 52 | 164,909 | 106,783 | 7,885 | 65.5% | 32/49 | $0.11460 | 2 |
-| Brief 2 | 39 | 114,535 | 72,751 | 5,923 | 63.6% | 23/38 | $0.08446 | 0 |
-| Brief 3 | 25 | 73,568 | 40,064 | 4,264 | 55.0% | 13/23 | $0.07169 | 0 |
+| Run | Calls | Input tokens | Cached input | Output tokens | Cached share | Calls with a cache hit | Cost |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Brief 1 | 52 | 164,909 | 106,783 | 7,885 | 65.5% | 32 of 49 | $0.115* |
+| Brief 2 | 39 | 114,535 | 72,751 | 5,923 | 63.6% | 23 of 38 | $0.084 |
+| Brief 3 | 25 | 73,568 | 40,064 | 4,264 | 55.0% | 13 of 23 | $0.072 |
 
-These are complete recorded test sessions, not matched benchmarks. They include planning, generation, checks and edits; Brief 2 also exercised alternatives and repair. Import is separate. Existing memory and warm prefixes were present, so these numbers should not be presented as cold-start costs. Brief 1 includes two Firecrawl records whose dollar costs are unknown; Briefs 2 and 3 have no Firecrawl calls. The Brief 1 dollar figure is therefore a known-cost subtotal.
+\*Brief 1 also made two Firecrawl calls. Firecrawl bills in credits, so those aren't in the dollar figure.
 
-Input totals include embeddings where attributed to the campaign. Cache share and request hits exclude embedding and Firecrawl tasks. A request hit means the provider reported at least one cached token; it does not mean the entire prompt was cached.
+So a full campaign comes to roughly 7 to 12 cents. Each run covers planning, writing every asset, the brand checks and an edit or two. Brief 2 also tried alternatives and a repair. Reading the brand folder is a separate one-time cost and isn't included.
+
+Keep in mind that these runs started warm. Memories already existed and the brand prefix was already in the provider's cache, so a first-ever run would cost a bit more. Runs also vary: rerunning Brief 3 end to end with one edit (on 4 November 2026) came to $0.10 over 41 calls, because that plan had more assets.
+
+"Cached share" means the share of input tokens the provider served from its prompt cache. "Calls with a cache hit" counts calls where at least some of the prompt was cached. Embedding and Firecrawl calls aren't counted in either column.
 
 ## A typical edit
 
-Observed edit-model calls from those sessions:
+The edit call itself, from those runs:
 
-| Task | Input tokens | Output tokens | Recorded USD |
+| Task | Input tokens | Output tokens | Cost |
 |---|---:|---:|---:|
-| edit.landing | 4262 | 396 | $0.00731 |
-| edit.landing | 4255 | 376 | $0.00720 |
-| edit.landing | 4005 | 218 | $0.00610 |
+| edit.landing | 4,262 | 396 | $0.0073 |
+| edit.landing | 4,255 | 376 | $0.0072 |
+| edit.landing | 4,005 | 218 | $0.0061 |
 
-These are the edit calls themselves. A conversational edit also incurs routing and review, and may trigger repair. The Inspector's full turn trace is the right way to quote an all-in edit cost; the table should not be mistaken for that total. Sibling assets are not regenerated.
+So editing one asset costs well under a cent, because only that asset is sent and rewritten. A chat edit also includes a routing call and a re-check, and sometimes a repair, so the full turn costs a bit more. The Inspector shows the full turn if you want the exact number.
 
-## Accounting and caching
+## How cost is worked out
 
-The ledger records the selected model, input, cached input, cache-write tokens when returned, output and calculated cost. With rates per million tokens:
+Each trace records the model, input tokens, cached tokens, cache-write tokens (when the provider reports them) and output tokens. With rates per million tokens:
 
 ```text
 cost = ((input - cached - written) × input_rate
@@ -37,12 +41,20 @@ cost = ((input - cached - written) × input_rate
         + output × output_rate) / 1,000,000
 ```
 
-`server/config.ts` contains the rate table; `server/llm.ts` applies it. Unsupported model rates produce an unknown cost, not a verified zero. The table is configuration, not a live price feed: check the supplied account's rates before quoting these estimates externally. Failed requests without usage cannot establish the provider's actual charge.
+`server/config.ts` holds the rates and `server/llm.ts` applies them. A model with no rate in the table shows "unknown" instead of $0, so missing prices don't quietly make things look cheaper. The table is hand-maintained, so check it against your account's prices before quoting these numbers anywhere.
 
-A stable brand prefix precedes task-specific context. The OpenAI cache key is enabled automatically for its endpoint, and the first generation wave is staggered to encourage prefix reuse. Neither mechanism guarantees a hit. Cache-write charges, where reported, are included rather than counted as savings.
+## Why caching works here
 
-## Reproduce the measurement
+Every prompt starts with the same compiled brand prefix, and the task-specific material goes after it. That gives the provider a long, identical prefix to cache. Orbit also sends OpenAI's `prompt_cache_key` and staggers the first round of asset writing slightly, so the later calls can reuse the cache the first one warmed. None of this guarantees a hit, so the table above reports what the provider actually returned.
 
-Run `node scripts/smoke.mjs brief-1`, then repeat for `brief-2` and `brief-3` with the app running and the sample brand compiled. Each run prints its campaign ID and totals. Open its Inspector, or request `/api/costs?campaignId=ID`, to inspect the breakdown. Live runs consume credits.
+Saving a preference to memory adds one small call on the fast model, and only when there are earlier preferences to compare it with.
 
-A clean import benchmark and controlled cold-versus-warm comparison are still outstanding. Firecrawl usage is tracked separately in credits; no dollar conversion is claimed without the account's plan rate. Historical runs on other endpoints are not evidence of OpenAI billing.
+## Run it yourself
+
+With the app running and the sample brand compiled:
+
+```bash
+node scripts/smoke.mjs brief-1
+```
+
+Repeat with `brief-2` and `brief-3`. Each run prints its campaign ID and totals. For the per-step breakdown, open that campaign's Inspector or call `/api/costs?campaignId=<id>`. These runs use real credits.

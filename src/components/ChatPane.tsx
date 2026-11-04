@@ -135,7 +135,12 @@ function Bubble({ m, campaign, fresh, onSend, onOpen }: { m: Message; campaign: 
         {card?.type === "edit" && (
           <button className="chip-link proof" onClick={() => onOpen({ asset: card.assetId })}>✓ revision {card.fromRev} → {card.toRev} · {card.unchanged} other assets untouched</button>
         )}
-        {card?.type === "memory" && <div className="chip-link memory">Remembered: {card.saved.join("; ")}</div>}
+        {card?.type === "memory" && (
+          <div className="chip-link memory">
+            {card.saved.length > 0 && <>Remembered: {card.saved.join("; ")}</>}
+            {card.replaced?.map((r) => <div key={r.to}>Updated: <s>{r.from}</s> → {r.to}</div>)}
+          </div>
+        )}
         {card?.type === "sources" && (
           <div className="web-sources">
             {card.items.map((x) => (

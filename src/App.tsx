@@ -1,10 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AuthScreen } from "./components/AuthScreen";
 import { BrandSetup } from "./components/BrandSetup";
 import { Home } from "./components/Home";
-import { currentSession, initSupabase, signOut } from "./session";
 import type { Brand, Campaign, PendingChanges } from "../shared/types";
-import { api, setUnauthorizedHandler, type BrandSummary, type Status } from "./api";
+import { api, type BrandSummary, type Status } from "./api";
 import { asMarkdown } from "./components/AssetsView";
 import { BrandKit } from "./components/BrandKit";
 import { MemoryDrawer } from "./components/MemoryDrawer";
@@ -75,20 +73,18 @@ function BrandChanges({ brand, onUpdate }: { brand: Brand; onUpdate: () => void 
 
 const LAST_BRAND = "orbit:lastBrand";
 
-/** Account menu: who is signed in, memory, brand, sign out. */
-function AccountMenu({ email, accounts, memoryCount, brandName, recent, onOpen, onMemory, onBrand, onKit, onSignOut }: {
-  email: string | null; accounts: boolean; memoryCount: number; brandName?: string;
+/** The menu behind the avatar: recent campaigns, brand kit, brands, memory. */
+function AccountMenu({ memoryCount, brandName, recent, onOpen, onMemory, onBrand, onKit }: {
+  memoryCount: number; brandName?: string;
   recent: { id: string; title: string; state?: string }[]; onOpen: (id: string) => void;
-  onMemory: () => void; onBrand: () => void; onKit: () => void; onSignOut: () => void;
+  onMemory: () => void; onBrand: () => void; onKit: () => void;
 }) {
   const [open, setOpen] = useState(false);
-  const initial = (email ?? "Y")[0].toUpperCase();
   return (
     <div className="menu-wrap account">
-      <button className="avatar-btn" title={email ?? "You"} onClick={() => setOpen(!open)}>{initial}</button>
+      <button className="avatar-btn" title="You" onClick={() => setOpen(!open)}>Y</button>
       {open && (
         <div className="menu right" onMouseLeave={() => setOpen(false)}>
-          {email && <div className="menu-head">{email}</div>}
           {recent.length > 0 && (
             <>
               <div className="menu-head">Recent campaigns</div>
@@ -104,7 +100,6 @@ function AccountMenu({ email, accounts, memoryCount, brandName, recent, onOpen, 
           <button onClick={() => (setOpen(false), onKit())}>Brand kit{brandName ? `: ${brandName}` : ""}</button>
           <button onClick={() => (setOpen(false), onBrand())}>Add or switch brand</button>
           <button onClick={() => (setOpen(false), onMemory())}>What Orbit remembers ({memoryCount})</button>
-          {accounts && <button onClick={() => (setOpen(false), onSignOut())}>Sign out</button>}
         </div>
       )}
     </div>
@@ -113,8 +108,6 @@ function AccountMenu({ email, accounts, memoryCount, brandName, recent, onOpen, 
 
 export function App() {
   const [status, setStatus] = useState<Status | null>(null);
-  const [signedIn, setSignedIn] = useState<boolean | null>(null);
-  const [me, setMe] = useState<{ email: string | null; accounts: boolean } | null>(null);
   const [brands, setBrands] = useState<BrandSummary[]>([]);
   const [brand, setBrand] = useState<Brand | null>(null);
   const [campaigns, setCampaigns] = useState<{ id: string; title: string; createdAt?: string; state?: string }[]>([]);
@@ -129,20 +122,7 @@ export function App() {
   const [error, setError] = useState("");
   const [tick, setTick] = useState(0);
 
-  // 1. Server config; 2. session (when accounts are on).
-  useEffect(() => {
-    setUnauthorizedHandler(() => setSignedIn(false));
-    void api.status().then(async (s) => {
-      setStatus(s);
-      if (s.auth.mode === "supabase") {
-        const sb = initSupabase(s.auth.url, s.auth.anonKey);
-        sb.auth.onAuthStateChange((_e, session) => setSignedIn(!!session));
-        setSignedIn(!!(await currentSession()));
-      } else setSignedIn(true);
-    }, (e) => setError(`Can't reach the Orbit server: ${(e as Error).message}`));
-  }, []);
-
-  // 3. Once signed in: who am I, which brands.
+  // Server config, then brands.
   const loadBrands = useCallback(async (preferId?: string) => {
     const bs = await api.brands();
     setBrands(bs);
@@ -150,10 +130,11 @@ export function App() {
     setBrand(pick ? await api.brand(pick.id) : null);
   }, []);
   useEffect(() => {
-    if (!signedIn) return;
-    void api.me().then(setMe).catch(() => {});
-    void loadBrands().catch((e) => setError(e.message));
-  }, [signedIn, loadBrands]);
+    void api.status().then((s) => {
+      setStatus(s);
+      return loadBrands();
+    }).catch((e) => setError(`Can't reach the Orbit server: ${(e as Error).message}`));
+  }, [loadBrands]);
   useEffect(() => {
     if (brand?.id) localStorage.setItem(LAST_BRAND, brand.id);
   }, [brand?.id]);
@@ -161,11 +142,11 @@ export function App() {
   // Every campaign has its own link (?c=<id>): open it on load, and keep the address bar in step.
   const deepLinked = useRef(false);
   useEffect(() => {
-    if (!signedIn || !brand || deepLinked.current) return;
+    if (!brand || deepLinked.current) return;
     deepLinked.current = true;
     const id = new URLSearchParams(location.search).get("c");
     if (id) void api.campaign(id).then(setCampaign, () => history.replaceState(null, "", location.pathname));
-  }, [signedIn, brand?.id]);
+  }, [brand?.id]);
   useEffect(() => {
     if (!deepLinked.current) return; // don't clear the link before it has been read
     const url = campaign ? `?c=${campaign.id}` : location.pathname;
@@ -216,16 +197,13 @@ export function App() {
   };
 
   if (error && !status) return <div className="home"><div className="home-card"><p>{error}</p></div></div>;
-  if (!status || signedIn === null) return <div className="home"><div className="home-card loading-card"><div className="spinner dark" /></div></div>;
-  if (!signedIn) return <AuthScreen onSignedIn={() => setSignedIn(true)} />;
+  if (!status) return <div className="home"><div className="home-card loading-card"><div className="spinner dark" /></div></div>;
 
   const selectedLabel = campaign?.assets.find((a) => a.id === selected)?.planned.label;
   const ready = brand?.status === "ready";
   const reading = brand && !ready && brand.status !== "error";
   const account = (
     <AccountMenu
-      email={me?.email ?? null}
-      accounts={!!me?.accounts}
       memoryCount={memoryCount}
       brandName={brand?.name}
       recent={[...campaigns].reverse()}
@@ -233,7 +211,6 @@ export function App() {
       onMemory={() => setShowMemory(true)}
       onBrand={() => setShowBrand(true)}
       onKit={() => setShowKit(true)}
-      onSignOut={() => void signOut().then(() => (setSignedIn(false), setCampaign(null), setBrand(null)))}
     />
   );
   const modals = (
@@ -243,7 +220,7 @@ export function App() {
         <BrandSetup
           brands={brands}
           current={brand}
-          localPath={status.auth.mode === "local" ? status.defaultBrandPath : undefined}
+          localPath={status.defaultBrandPath}
           onClose={() => setShowBrand(false)}
           onReady={(b) => (setShowBrand(false), setCampaign(null), setShowKit(true), void loadBrands(b.id))}
           onSwitch={(id) => (setCampaign(null), void loadBrands(id))}

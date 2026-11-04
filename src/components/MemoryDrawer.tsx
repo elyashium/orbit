@@ -48,7 +48,7 @@ export function MemoryDrawer({ brandId, onClose, onChange }: { brandId: string; 
                   ) : (
                     <div className={`memory-text ${s.kind === "sample" ? "sample" : ""}`}>{m.text}</div>
                   )}
-                  <div className="muted small">From: “{m.origin.slice(0, 140)}” · {new Date(m.createdAt).toLocaleDateString()}{m.scope !== "all" ? ` · ${m.scope}` : ""}</div>
+                  <div className="muted small">From: “{m.origin.slice(0, 140)}” · {new Date(m.createdAt).toLocaleDateString()}{m.scope !== "all" ? ` · ${m.scope}` : ""}{m.replacedBy ? " · replaced by a newer preference" : ""}</div>
                   <div className="row">
                     <button className="link-btn" onClick={() => (setEditing(m.id), setDraft(m.text))}>Edit</button>
                     <button className="link-btn" onClick={() => void update(m.id, { active: !m.active })}>{m.active ? "Turn off" : "Turn on"}</button>

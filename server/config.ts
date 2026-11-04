@@ -54,18 +54,8 @@ export const config = {
   firecrawlKey: process.env.FIRECRAWL_API_KEY || "",
   /** Speech to text for the mic button (Sarvam). */
   sarvamKey: process.env.SARVAM_API_KEY || "",
-  /** Accounts + database. Leave empty to run single-user on this machine. */
-  supabase: {
-    url: (process.env.SUPABASE_URL || "").replace(/\/$/, ""),
-    anonKey: process.env.SUPABASE_ANON_KEY || "", // public: sent to the browser for sign-in
-    serviceKey: process.env.SUPABASE_SERVICE_ROLE_KEY || "", // secret: server only
-  },
-  /** Interface to listen on: 127.0.0.1 locally, 0.0.0.0 in a container. */
+  /** Interface to listen on. Orbit is a single-user local app, so it stays on loopback. */
   host: process.env.HOST || "127.0.0.1",
-  /** Extra origins allowed to call the API (comma-separated), e.g. https://orbit.example.com */
-  appOrigins: list(process.env.APP_ORIGINS, ""),
-  /** Optional brand every signed-in user can use (read-only), e.g. a sample brand for demos. */
-  demoBrandId: process.env.DEMO_BRAND_ID || "",
 };
 
 /** USD per 1M tokens: [input, cachedRead, output, cacheWrite?]. Unknown models report cost as unknown. */

@@ -1,9 +1,4 @@
 import type { Brand, Campaign, CampaignSettings, CampaignStyle, Memory, PendingChanges, Trace } from "../shared/types";
-import { accessToken } from "./session";
-
-/** Called when the server says the session is gone (expired or signed out elsewhere). */
-let onUnauthorized = () => {};
-export const setUnauthorizedHandler = (fn: () => void) => (onUnauthorized = fn);
 
 export interface BrandKitInfo {
   health: { level: "good" | "gap" | "tip"; title: string; detail: string }[];
@@ -22,11 +17,8 @@ export interface VersionSummary { v: number; at: string; label: string; ops: num
 async function req<T>(method: string, url: string, body?: unknown): Promise<T> {
   const headers: Record<string, string> = {};
   if (body) headers["Content-Type"] = "application/json";
-  const token = accessToken();
-  if (token) headers.Authorization = `Bearer ${token}`;
   const res = await fetch(url, { method, headers, body: body ? JSON.stringify(body) : undefined });
   const json = await res.json().catch(() => ({}));
-  if (res.status === 401) onUnauthorized();
   if (!res.ok) throw new Error((json as { error?: string }).error ?? res.statusText);
   return json as T;
 }
@@ -39,7 +31,6 @@ export interface Status {
   defaultBrandPath: string;
   temperatureIgnoredBy: string[];
   stt: boolean;
-  auth: { mode: "local" } | { mode: "supabase"; url: string; anonKey: string };
 }
 export type BrandSummary = Omit<Brand, "kernel" | "images" | "docs"> & { docCount: number };
 export type TraceSummary = Omit<Trace, "request" | "response" | "brandId" | "campaignId">;
@@ -58,9 +49,7 @@ export const api = {
   brand: (id: string) => req<Brand>("GET", `/api/brands/${id}`),
   importBrand: (path: string) => req<Brand>("POST", "/api/brands", { path }),
   briefs: (brandId: string) => req<{ path: string; text: string }[]>("GET", `/api/brands/${brandId}/briefs`),
-  // <img> can't send headers, so the token rides along as a query parameter when signed in.
-  imageUrl: (brandId: string, file: string) => `/api/brands/${brandId}/images/${encodeURIComponent(file)}${accessToken() ? `?access_token=${accessToken()}` : ""}`,
-  me: () => req<{ id: string; email: string | null; accounts: boolean }>("GET", "/api/me"),
+  imageUrl: (brandId: string, file: string) => `/api/brands/${brandId}/images/${encodeURIComponent(file)}`,
   createUploadBrand: (name: string) => req<Brand>("POST", "/api/brands/upload", { name }),
   uploadFiles: (brandId: string, files: { path: string; data: string }[]) => req<{ saved: number }>("POST", `/api/brands/${brandId}/files`, { files }),
   kit: (brandId: string) => req<BrandKitInfo>("GET", `/api/brands/${brandId}/kit`),
